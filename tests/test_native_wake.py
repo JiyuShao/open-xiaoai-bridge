@@ -19,7 +19,13 @@ from core.native_wake import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-ENV = {"NATIVE_WAKE_ENABLE": "1", "OPEN_XIAOAI_TOKEN": "offline-test-token"}
+# Keep legacy application fixtures on the complete-response path.  Streaming
+# has its own focused tests and production enables it explicitly.
+ENV = {
+    "NATIVE_WAKE_ENABLE": "1",
+    "OPEN_XIAOAI_TOKEN": "offline-test-token",
+    "HERMES_CHAT_STREAMING_ENABLE": "0",
+}
 
 
 class Config:

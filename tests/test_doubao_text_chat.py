@@ -6,7 +6,6 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
 
@@ -76,13 +75,12 @@ class DoubaoTextChatTest(unittest.TestCase):
 
     def test_timeout_during_history_write_does_not_commit_a_failed_turn(self):
         self.chat("已保存的对话")
-        started = time.monotonic()
         process, failed = self.chat("写入超时的对话", "--mock-failure", "locked-history")
-        elapsed = time.monotonic() - started
         self.assertNotEqual(process.returncode, 0)
         self.assertIsNone(failed["reply"])
         self.assertEqual(failed["error"], "TimeoutError")
-        self.assertLess(elapsed, 3)
+        # 只测请求取消，不将受 CPU 配额影响的 Python 冷启动计入超时。
+        self.assertLess(failed["request_elapsed_seconds"], 3)
         _, recovered = self.chat("检查恢复后的历史")
         self.assertEqual(recovered["history_messages"], 2)
 

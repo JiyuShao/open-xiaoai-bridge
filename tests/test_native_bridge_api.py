@@ -9,7 +9,7 @@ import sys
 import tempfile
 import types
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -30,7 +30,7 @@ class NativeBridgeAPITest(unittest.IsolatedAsyncioTestCase):
             self.calls.append(script)
             return json.dumps(self.device_result)
 
-        self.config = {"app_id": "fake-app", "access_key": "test-only-credential"}
+        self.config = {"api_key": "test-only-credential"}
         self.play = AsyncMock()
         self.active_tokens = set()
         self.next_token = 0
@@ -67,6 +67,28 @@ class NativeBridgeAPITest(unittest.IsolatedAsyncioTestCase):
             context.stop()
         self.temp.cleanup()
 
+    async def test_records_require_authentication_and_expose_no_paths_or_audio(self):
+        from core.services.ambient.store import RecordStore
+        from core.services.ambient.tools import RecordTools
+        from datetime import datetime, timezone
+        store = RecordStore(Path(self.temp.name)/'ambient')
+        row = store.add_segment(b'\0\0'*512,datetime(2026,10,30,tzinfo=timezone.utc))
+        store.update(row['day'],row['id'],state='completed',text='合成的谈话事实')
+        GLOBAL_STATES['app'] = types.SimpleNamespace(record_tools=RecordTools(store))
+        with patch.dict(os.environ,{'OPEN_XIAOAI_TOKEN':'test-record-credential'}):
+            response = await self.client.post('/api/records/query',json={'day':row['day']})
+            self.assertEqual(response.status,401)
+            headers={'Authorization':'Bearer test-record-credential'}
+            response = await self.client.post('/api/records/query',json={'day':row['day']},headers=headers)
+            self.assertEqual(response.status,200)
+            result=await response.json()
+            self.assertEqual(result['data']['records'][0]['text'],'合成的谈话事实')
+            self.assertNotIn(self.temp.name,json.dumps(result))
+            response = await self.client.post('/api/records/query',json={'day':row['day'],'path':'/etc/passwd'},headers=headers)
+            self.assertEqual(response.status,400)
+        self.assertEqual(self.calls,[])
+        self.play.assert_not_awaited()
+
     async def test_special_text_remains_one_json_argument_with_raw_result(self):
         command = "打开 '客厅'\n灯; $(echo injected); `echo test`"
         response = await self.client.post("/api/xiaoai/command", json={
@@ -81,6 +103,85 @@ class NativeBridgeAPITest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.device_result, result["operation"]["response"])
         self.assertEqual("accepted_only", result["operation"]["confirmation"])
         self.assertEqual("mock", result["operation"]["parameters"]["evidence"])
+
+    async def test_authenticated_hermes_http_tool_uses_active_voice_turn(self):
+        tools = types.SimpleNamespace(
+            definitions=[{'type':'function','function':{'name':'ha_state'}}],
+            invoke=AsyncMock(return_value={'data':{'state':'23'}}))
+        session_key = 'agent:xiaoai-doubao:readonly'
+        GLOBAL_STATES['app'] = types.SimpleNamespace(conversation_tools={session_key:tools})
+        with patch.dict(os.environ, {'OPEN_XIAOAI_TOKEN':'test-http-token'}):
+            payload={'arguments':{'entity_id':'sensor.test'},'request_id':'native-call-1','session_key':session_key}
+            response=await self.client.post('/api/tools/ha_state', json=payload)
+            self.assertEqual(response.status,401)
+            headers={'Authorization':'Bearer test-http-token'}
+            response=await self.client.get('/api/tools?session_key='+session_key,headers=headers)
+            self.assertEqual((await response.json())['tools'],tools.definitions)
+            response=await self.client.post('/api/tools/ha_state',json=payload,headers=headers)
+            self.assertEqual(response.status,200)
+            tools.invoke.assert_awaited_once_with('native-call-1','ha_state',json.dumps(payload['arguments']))
+            response=await self.client.post('/api/tools/run_shell',json=payload,headers=headers)
+            self.assertEqual(response.status,400)
+            response=await self.client.post('/api/xiaoai/announce',json={'text':'不会播放'})
+            self.assertEqual(response.status,401)
+        self.assertEqual(self.calls,[])
+        self.play.assert_not_awaited()
+
+    async def test_readonly_device_status_is_authenticated_and_does_not_mutate(self):
+        with patch.dict(os.environ, {'OPEN_XIAOAI_TOKEN': 'test-device-token'}):
+            response = await self.client.get('/api/xiaoai/device-readonly')
+            self.assertEqual(response.status, 401)
+            headers = {'Authorization': 'Bearer test-device-token'}
+            response = await self.client.get('/api/xiaoai/device-readonly', headers=headers)
+            self.assertEqual(response.status, 200)
+            body = await response.json()
+            self.assertTrue(body['success'])
+            self.assertIn('model', body['data'])
+            before = len(self.calls)
+            response = await self.client.get('/api/tools?session_key=agent:xiaoai-doubao:readonly', headers=headers)
+            tools = await response.json()
+            names = {item['function']['name'] for item in tools['tools']}
+            self.assertIn('xiaoai_device_status', names)
+            response = await self.client.post(
+                '/api/tools/xiaoai_device_status',
+                json={'arguments': {}, 'request_id': 'device-status-1',
+                      'session_key': 'agent:xiaoai-doubao:readonly'}, headers=headers)
+            self.assertEqual(response.status, 200)
+            self.assertTrue((await response.json())['success'])
+            self.assertGreater(len(self.calls), before)
+            self.assertNotIn('mibrain ai_service', '\n'.join(self.calls))
+        self.play.assert_not_awaited()
+
+    async def test_http_device_request_id_survives_new_tool_context_and_conflicts(self):
+        from tests.test_home_assistant import home_environment
+        async with home_environment() as (home, calls, states):
+            home.bridge = self.server.native_bridge
+            GLOBAL_STATES['app'] = types.SimpleNamespace(
+                conversation_tools={}, home_assistant=home, record_tools=None)
+            with patch.dict(os.environ, {'OPEN_XIAOAI_TOKEN':'test-http-token'}):
+                headers = {'Authorization':'Bearer test-http-token'}
+                payload = {'arguments':{'entity_id':'light.living','action':'turn_on','route':'home_assistant'},
+                           'request_id':'http-device-retry','session_key':'agent:xiaoai-doubao:test',
+                           'user_text':'通过HA打开灯'}
+                replies = []
+                for _ in range(2):
+                    response = await self.client.post('/api/tools/device_control',json=payload,headers=headers)
+                    self.assertEqual(response.status,200)
+                    replies.append((await response.json())['result']['data'])
+                self.assertEqual(sum(call[0]=='POST' for call in calls),1)
+                self.assertEqual(replies[0]['request_id'],'http-device-retry')
+                self.assertEqual(replies[1]['duplicate_count'],1)
+                payload['arguments']['action'] = 'turn_off'
+                response = await self.client.post('/api/tools/device_control',json=payload,headers=headers)
+                self.assertEqual(response.status,400)
+                self.assertEqual(sum(call[0]=='POST' for call in calls),1)
+                self.assertEqual(states['light.living']['state'],'on')
+
+    async def test_network_api_refuses_start_without_authentication(self):
+        with patch.dict(os.environ, {'OPEN_XIAOAI_TOKEN':''}):
+            server=APIServer(host='0.0.0.0', operation_evidence='mock')
+            with self.assertRaises(ValueError):
+                await server.start()
 
     async def test_transport_failure_is_unknown_not_rejected(self):
         self.device_result = {"stdout": "", "stderr": "offline", "exit_code": -1}
@@ -138,6 +239,74 @@ class NativeBridgeAPITest(unittest.IsolatedAsyncioTestCase):
         records = await (await self.client.get("/api/xiaoai/operations")).json()
         self.assertEqual(3, len(records["operations"]))
         self.assertNotIn("test-only-credential", json.dumps(records))
+
+    async def test_interrupt_only_stops_playback_and_does_not_end_conversation(self):
+        stop_conversation = Mock()
+        GLOBAL_STATES["xiaoai"].stop_conversation = stop_conversation
+        response = await self.client.post(
+            "/api/xiaoai/interrupt", json={"request_id": "interrupt-playback-only"}
+        )
+        self.assertEqual(202, response.status, await response.text())
+        self.assertEqual("accepted", (await response.json())["operation"]["status"])
+        stop_conversation.assert_not_called()
+
+    async def test_end_conversation_is_a_deduplicated_session_cleanup_operation(self):
+        with patch("core.services.api_server.EventManager") as manager:
+            manager.end_conversation = AsyncMock(return_value={
+                "ended": True,
+                "active_before": True,
+                "already_idle": False,
+            })
+            payload = {
+                "request_id": "end-mixed-session-1",
+                "session_key": "agent:xiaoai-doubao:default",
+            }
+            first = await self.client.post("/api/xiaoai/end_conversation", json=payload)
+            second = await self.client.post("/api/xiaoai/end_conversation", json=payload)
+            self.assertEqual(200, first.status, await first.text())
+            self.assertEqual(200, second.status, await second.text())
+            first_result = await first.json()
+            second_result = await second.json()
+            self.assertEqual("completed", first_result["operation"]["status"])
+            self.assertEqual("completed", second_result["operation"]["status"])
+            self.assertEqual(1, second_result["operation"]["duplicate_count"])
+            manager.end_conversation.assert_awaited_once()
+
+    async def test_doubao_api_uses_server_key_and_never_returns_provider_secrets(self):
+        response = await self.client.post("/api/tts/doubao", json={"text": "测试", "blocking": True})
+        self.assertEqual(200, response.status, await response.text())
+        self.assertEqual("test-only-credential", self.play.await_args.kwargs["api_key"])
+        self.assertNotIn("app_id", self.play.await_args.kwargs)
+        self.play.side_effect = RuntimeError("provider echoed test-only-credential")
+        response = await self.client.post("/api/tts/doubao", json={"text": "测试", "blocking": True})
+        self.assertEqual(500, response.status)
+        self.assertNotIn("test-only-credential", await response.text())
+
+    async def test_doubao_playback_pauses_custom_kws_until_audio_finishes(self):
+        from core.ref import set_kws
+
+        kws = types.SimpleNamespace(paused=False)
+        kws.pause = lambda: setattr(kws, "paused", True)
+        kws.resume = lambda: setattr(kws, "paused", False)
+        set_kws(kws)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def play_until_released(*_args, **_kwargs):
+            self.assertTrue(kws.paused)
+            started.set()
+            await release.wait()
+
+        self.play.side_effect = play_until_released
+        request = asyncio.create_task(
+            self.client.post("/api/tts/doubao", json={"text": "长播报", "blocking": True})
+        )
+        await asyncio.wait_for(started.wait(), 1)
+        self.assertTrue(kws.paused)
+        release.set()
+        response = await asyncio.wait_for(request, 1)
+        self.assertEqual(200, response.status, await response.text())
+        self.assertFalse(kws.paused)
 
     async def test_invalid_input_does_not_reach_device(self):
         for payload in ([], {"command": ""}, {"command": "打开灯", "silent": "false"},

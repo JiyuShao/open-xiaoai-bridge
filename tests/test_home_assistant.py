@@ -112,7 +112,7 @@ class HomeAssistantBoundaryTest(unittest.IsolatedAsyncioTestCase):
         ])
 
     async def test_allow_all_rejects_invalid_service_path_before_network(self):
-        from core.services.home_assistant import HomeAssistantService
+        from core.services.home_assistant import HomeAssistantClient, HomeAssistantService
         from core.services.native_bridge import NativeBridgeService
         from core.services.operation_records import OperationRecords
         with tempfile.TemporaryDirectory() as temporary:
@@ -160,27 +160,26 @@ class HomeAssistantControlTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result['status'],'unknown')
             self.assertNotEqual(result['confirmation'],'observed_state')
 
-    async def test_explicit_ha_and_native_routing_never_double_send(self):
+    async def test_default_ha_and_explicit_native_routing_never_double_send(self):
         from unittest.mock import AsyncMock
         import types
         async with home_environment() as (service,calls,states):
             speaker=types.SimpleNamespace(ask_xiaoai_result=AsyncMock(return_value=types.SimpleNamespace(stdout='{"code":0}',stderr='',exit_code=0)))
             service.bridge.speaker_provider=lambda:speaker
             service.allowed['light.living']['native']=True
-            native=await service.control('light.living','turn_on',{},'auto',session_key='test',user_text='打开客厅灯')
-            self.assertEqual(native['status'],'accepted')
-            self.assertFalse(any(call[0]=='POST' for call in calls))
+            default=await service.control('light.living','turn_on',{},'auto',session_key='test',user_text='打开客厅灯')
+            self.assertEqual(default['status'],'completed')
+            self.assertEqual(sum(call[0]=='POST' for call in calls),1)
             ha=await service.control('light.living','turn_off',{},'auto',session_key='test',user_text='通过HA关闭客厅灯')
             self.assertEqual(ha['status'],'completed')
-            speaker.ask_xiaoai_result.assert_awaited_once()
-            self.assertEqual(sum(call[0]=='POST' for call in calls),1)
+            speaker.ask_xiaoai_result.assert_not_awaited()
+            self.assertEqual(sum(call[0]=='POST' for call in calls),2)
 
     async def test_ambiguity_and_high_risk_require_bound_explicit_confirmation(self):
         async with home_environment() as (service,calls,states):
-            service.allowed['light.living']['native']=None
             result=await service.control('light.living','turn_on',{},'auto',session_key='test',user_text='打开灯')
-            self.assertEqual(result['status'],'needs_info')
-            self.assertEqual(calls,[])
+            self.assertEqual(result['status'],'completed')
+            self.assertEqual(sum(call[0]=='POST' for call in calls),1)
             service.allowed['light.living'].update(native=False,risk='high')
             proposal=await service.control('light.living','turn_on',{},'auto',session_key='test',user_text='打开灯')
             self.assertEqual(proposal['status'],'needs_confirmation')
@@ -239,7 +238,7 @@ class HomeAssistantControlTest(unittest.IsolatedAsyncioTestCase):
             speaker=types.SimpleNamespace(ask_xiaoai_result=AsyncMock(return_value=types.SimpleNamespace(stdout='{"code":0}',stderr='',exit_code=0)))
             service.bridge.speaker_provider=lambda:speaker
             service.allowed['light.living']['native']=True
-            record=await service.control('light.living','turn_on',{},session_key='test',user_text='开灯')
+            record=await service.control('light.living','turn_on',{},session_key='test',user_text='用原生小爱开灯')
             self.assertEqual(record['parameters']['decision']['route'],'native')
             self.assertEqual(record['parameters']['decision']['entity_id'],'light.living')
             tools=ConversationTools(service.bridge,'test',home=service,user_text='通过HA关闭灯')
@@ -252,16 +251,15 @@ class HomeAssistantControlTest(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import AsyncMock
         import types
         async with home_environment() as (service,calls,states):
-            service.allowed['light.living']['native']=None
             result=await service.control('light.living','turn_on',{},'home_assistant',session_key='test',user_text='打开灯')
-            self.assertEqual(result['status'],'needs_info')
-            self.assertEqual(calls,[])
+            self.assertEqual(result['status'],'completed')
+            self.assertEqual(sum(call[0]=='POST' for call in calls),1)
             service.allowed['light.living']['native']=True
             speaker=types.SimpleNamespace(ask_xiaoai_result=AsyncMock(return_value=types.SimpleNamespace(stdout='{"code":0}',stderr='',exit_code=0)))
             service.bridge.speaker_provider=lambda:speaker
             result=await service.control('light.living','turn_on',{},'home_assistant',session_key='test',user_text='打开灯')
-            self.assertEqual(result['parameters']['decision']['route'],'native')
-            self.assertFalse(any(call[0]=='POST' for call in calls))
+            self.assertEqual(result['parameters']['decision']['route'],'home_assistant')
+            self.assertEqual(sum(call[0]=='POST' for call in calls),2)
 
     async def test_read_only_service_exposes_reads_and_rejects_mutations(self):
         from core.services.home_assistant import HomeAssistantService

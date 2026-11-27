@@ -44,6 +44,44 @@ class WakeModeTest(unittest.TestCase):
             with self.subTest(environment=environment), self.assertRaises(ValueError):
                 self.setup_config(environment)
 
+    def test_mixed_profile_uses_low_latency_streaming_tts_defaults(self):
+        import main
+        with mock.patch.dict(
+            os.environ,
+            {
+                "WAKE_MODE": "mixed",
+                "OPENAI_ENABLE": "1",
+                "API_SERVER_ENABLE": "1",
+                "HA_ENABLE": "0",
+            },
+            clear=True,
+        ):
+            main.setup_config()
+            from core.utils.config_loader import load_config_module
+
+            config = load_config_module(force_reload=True).APP_CONFIG
+        self.assertEqual(config["tts"]["doubao"]["audio_format"], "pcm")
+        self.assertTrue(config["tts"]["doubao"]["stream"])
+
+    def test_playback_barge_in_requires_echo_reference(self):
+        from core.services.audio.barge_in import resolve_barge_in_capability
+
+        disabled = resolve_barge_in_capability({"wakeup": {"barge_in": {}}})
+        self.assertFalse(disabled.allowed)
+        self.assertEqual("disabled_by_config", disabled.reason)
+
+        no_reference = resolve_barge_in_capability({
+            "wakeup": {"barge_in": {"enabled": True, "echo_reference": False}}
+        })
+        self.assertFalse(no_reference.allowed)
+        self.assertEqual("echo_reference_unavailable", no_reference.reason)
+
+        available = resolve_barge_in_capability({
+            "wakeup": {"barge_in": {"enabled": True, "echo_reference": True}}
+        })
+        self.assertTrue(available.allowed)
+        self.assertEqual("echo_reference_available", available.reason)
+
 
 class MixedRoutingTest(unittest.IsolatedAsyncioTestCase):
     async def test_words_switch_sessions_without_overlapping_vad_hooks(self):
@@ -104,6 +142,7 @@ class MixedRoutingTest(unittest.IsolatedAsyncioTestCase):
         from tests.test_native_wake import application
         class Response:
             status = 200
+            headers = {}
             async def __aenter__(self):
                 return self
             async def __aexit__(self, *args):
@@ -130,7 +169,7 @@ class MixedRoutingTest(unittest.IsolatedAsyncioTestCase):
             import aiohttp
             config = app.config.get_app_config()
             config["openai"]["history_path"] = str(app.config.get_config_path().parent / "sessions.sqlite3")
-            config["tts"]["doubao"].update(app_id="test", access_key="test")
+            config["tts"]["doubao"].update(api_key="test")
             OpenAIManager.initialize_from_config(enabled=True)
             runtime = importlib.import_module("open_xiaoai_server")
             for name in ("start_recording", "stop_recording", "start_playing", "stop_playing"):
@@ -142,6 +181,7 @@ class MixedRoutingTest(unittest.IsolatedAsyncioTestCase):
                 playing.set()
                 await asyncio.Event().wait()
             runtime.tts_play = tts
+            runtime.tts_stream_play = tts
             kws = mock.Mock(paused=False)
             kws.pause.side_effect = lambda: setattr(kws, "paused", True)
             kws.resume.side_effect = lambda: setattr(kws, "paused", False)
@@ -172,6 +212,7 @@ class MixedRoutingTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(requests), 1)
                     self.assertEqual(requests[0]["messages"][-1]["content"], "你好")
                     self.assertFalse(any("pnshelper event_notify" in c.args[0] for c in transport.await_args_list))
+                    self.assertTrue(any("/bin/show_led 2" in c.args[0] for c in transport.await_args_list))
                 finally:
                     await EventManager.interrupt_mixed()
                     await OpenAIManager.close()

@@ -104,7 +104,7 @@ class HermesStreamTransportTest(unittest.IsolatedAsyncioTestCase):
             self.closed = True
 
     async def test_reuses_session_and_emits_events_from_two_streams(self):
-        from core.services.hermes_stream import HermesStreamTransport, TextDelta, TurnFinished
+        from core.services.hermes_stream import HermesStreamTransport, TextDelta, TurnFinished, TransportTiming
 
         session = self.Session([
             self.Response(chunks=['data: {"choices":[{"delta":{"content":"一"}}]}\n\ndata: [DONE]\n\n'.encode()]),
@@ -113,12 +113,26 @@ class HermesStreamTransportTest(unittest.IsolatedAsyncioTestCase):
         transport = HermesStreamTransport("http://hermes/v1", session=session)
         first = [event async for event in transport.stream({"stream": True}, {"X-Test": "one"})]
         second = [event async for event in transport.stream({"stream": True}, {"X-Test": "two"})]
-        self.assertEqual(first, [TextDelta("一"), TurnFinished("done")])
-        self.assertEqual(second, [TextDelta("二"), TurnFinished("done")])
+        self.assertIsInstance(first[0], TransportTiming)
+        self.assertIsInstance(second[0], TransportTiming)
+        self.assertEqual(first[1:], [TextDelta("一"), TurnFinished("done")])
+        self.assertEqual(second[1:], [TextDelta("二"), TurnFinished("done")])
         self.assertEqual(len(session.calls), 2)
         self.assertEqual(session.calls[0][1]["allow_redirects"], False)
         self.assertIs(transport.session, session)
         await transport.close()
+
+    async def test_first_byte_precedes_complete_sse_event(self):
+        from core.services.hermes_stream import HermesStreamTransport, TransportTiming, TextDelta
+
+        response = self.Response(chunks=[b"", b": keep-alive\n\n", b'data: {"choices":',
+            b'[{"delta":{"content":"hello"}}]}\n\ndata: [DONE]\n\n'])
+        transport = HermesStreamTransport("http://hermes/v1", session=self.Session([response]))
+        events = [event async for event in transport.stream({"stream": True}, {})]
+        self.assertIsInstance(events[0], TransportTiming)
+        self.assertEqual(events[0].stage, "first_byte")
+        self.assertEqual(events[1], TextDelta("hello"))
+        self.assertEqual(sum(isinstance(event, TransportTiming) for event in events), 1)
 
     async def test_non_streaming_json_is_returned_as_fallback_and_cached(self):
         from core.services.hermes_stream import HermesStreamFallback, HermesStreamTransport

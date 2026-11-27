@@ -83,6 +83,26 @@ class OpenAIStreamingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(headers["X-Hermes-Session-Id"], "agent:xiaoai-doubao:test")
         self.assertEqual(OpenAIManager._last_stream_timings["streaming"], 1.0)
 
+    async def test_per_turn_timing_callback_distinguishes_bytes_events_and_sentences(self):
+        import time
+        from core.services.hermes_stream import TransportTiming, TextDelta, TurnFinished
+
+        async def measured_stream(_payload, _headers):
+            yield TransportTiming("first_byte", time.monotonic())
+            await asyncio.sleep(0)
+            yield TextDelta("完整句子。")
+            yield TurnFinished()
+
+        self.transport.stream = measured_stream
+        snapshots = []
+        await self.manager.chat_turn_stream("你好", on_timings=snapshots.append)
+        self.assertEqual(len(snapshots), 1)
+        metrics = snapshots[0]
+        self.assertEqual(metrics["outcome"], "completed")
+        self.assertLessEqual(metrics["first_byte"], metrics["first_event"])
+        self.assertLessEqual(metrics["first_event"], metrics["first_sentence"])
+        self.assertLessEqual(metrics["first_sentence"], metrics["finish"])
+
     async def test_unpunctuated_tail_is_flushed_once(self):
         from core.openai import OpenAIManager
         from core.services.hermes_stream import TextDelta, TurnFinished
@@ -113,10 +133,14 @@ class OpenAIStreamingTest(unittest.IsolatedAsyncioTestCase):
         self.manager._request_chat_completion = AsyncMock(return_value=("完整回复。", None))
         self.transport.events = HermesStreamFallback({"choices": []})
         spoken = []
-        response, _ = await OpenAIManager.chat_turn_stream("继续", on_sentence=spoken.append)
+        snapshots = []
+        response, _ = await OpenAIManager.chat_turn_stream("继续", on_sentence=spoken.append,
+                                                       on_timings=snapshots.append)
         self.assertEqual(response, "完整回复。")
         self.assertEqual(spoken, ["完整回复。"])
         self.manager._request_chat_completion.assert_awaited_once_with("继续", None)
+        self.assertEqual(snapshots[0]["outcome"], "fallback")
+        self.assertIn("fallback_duration", snapshots[0])
 
     async def test_native_json_voice_envelope_is_decoded_before_silent_output(self):
         from core.openai import OpenAIManager
@@ -171,12 +195,15 @@ class OpenAIStreamingTest(unittest.IsolatedAsyncioTestCase):
 
         self.transport.stream = delayed_stream
         spoken = []
-        task = asyncio.create_task(OpenAIManager.chat_turn_stream("打断", on_sentence=spoken.append))
+        snapshots = []
+        task = asyncio.create_task(OpenAIManager.chat_turn_stream("打断", on_sentence=spoken.append,
+                                                               on_timings=snapshots.append))
         await ready.wait()
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await task
         self.assertEqual(spoken, ["旧回复。"])
+        self.assertEqual(snapshots[0]["outcome"], "cancelled")
 
     async def test_conversation_controller_queue_does_not_repeat_aggregate_reply(self):
         from core.openai_conversation import OpenAIConversationController
@@ -187,10 +214,14 @@ class OpenAIStreamingTest(unittest.IsolatedAsyncioTestCase):
             _chat_streaming_enabled = True
             _protocol = "hermes_native"
             _session_key = "agent:xiaoai-doubao:test"
+            _last_stream_timings = {"first_text": 0.1, "first_sentence": 0.2}
+            _rule_prompt = ""
 
-            async def chat_turn_stream(self, _text, _tools, *, on_sentence):
+            async def chat_turn_stream(self, _text, _tools, *, on_sentence, on_timings=None):
                 await on_sentence("第一句。", None)
                 await on_sentence("第二句", None)
+                if on_timings:
+                    on_timings(self._last_stream_timings)
                 return "第一句。第二句", None
 
             async def _play_response_with_tts(self, text, **_kwargs):
@@ -201,7 +232,8 @@ class OpenAIStreamingTest(unittest.IsolatedAsyncioTestCase):
             begin_playback_session=lambda: 7,
             stop_tts_playback=lambda _token: None,
         )
-        with mock.patch.dict(sys.modules, {"open_xiaoai_server": fake_server}):
+        with mock.patch.dict(sys.modules, {"open_xiaoai_server": fake_server}), \
+             mock.patch("core.openai_conversation.logger.info") as playback_log:
             controller = OpenAIConversationController.__new__(OpenAIConversationController)
             controller.backend = Backend()
             controller._cfg = lambda _key, default=None: default
@@ -217,6 +249,43 @@ class OpenAIStreamingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response, "第一句。第二句")
         self.assertEqual(played, ["第一句。", "第二句"])
         self.assertTrue(controller._feedback_succeeded)
+        entries = [call.args[0] for call in playback_log.call_args_list]
+        self.assertTrue(any("first_sentence_ms=200" in entry for entry in entries))
+        first_end = next(i for i, entry in enumerate(entries)
+                         if "sentence=1 stage=tts_return" in entry)
+        second_start = next(i for i, entry in enumerate(entries)
+                            if "sentence=2 stage=tts_start" in entry)
+        self.assertLess(first_end, second_start)
+        self.assertFalse(any("第一句" in entry or "你好" in entry for entry in entries))
+
+    async def test_streaming_turn_mutes_before_first_sentence_and_captures_asr_timing(self):
+        from core.openai_conversation import OpenAIConversationController
+        from core import external_conversation
+
+        controller = OpenAIConversationController.__new__(OpenAIConversationController)
+        controller.backend = types.SimpleNamespace(_chat_streaming_enabled=True, _rule_prompt="")
+        controller._cfg = lambda _key, default=None: default
+        controller._wait_for_speech = AsyncMock(return_value=b"synthetic PCM")
+        controller._stop_recording = AsyncMock()
+        controller._play_tts = AsyncMock()
+        controller._finish_turn_feedback = AsyncMock(return_value=False)
+        controller._play_notify = AsyncMock()
+        controller._start_recording = AsyncMock()
+        controller._wait_for_silence = AsyncMock()
+
+        async def request(_text):
+            controller._stop_recording.assert_awaited_once()
+            return "合成回复"
+
+        controller._request_response = request
+        asr = types.SimpleNamespace(ASRService=types.SimpleNamespace(asr=lambda *_a, **_k: "你好"))
+        with mock.patch.dict(sys.modules, {"core.services.audio.asr": asr}), \
+             mock.patch.object(external_conversation, "get_vad", return_value=object()):
+            result = await controller._run_one_turn_with_local_asr()
+        self.assertEqual(result, "continue")
+        metrics = controller._turn_input_timings
+        self.assertLessEqual(metrics["speech_captured"], metrics["asr_start"])
+        self.assertLessEqual(metrics["asr_start"], metrics["asr_end"])
 
 
 if __name__ == "__main__":

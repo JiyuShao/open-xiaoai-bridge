@@ -12,7 +12,7 @@ from tests.test_native_wake import application
 
 
 class OperationConversationTest(unittest.IsolatedAsyncioTestCase):
-    async def conversation(self, *, continuous=False, cancel=False):
+    async def conversation(self, *, continuous=False, cancel=False, records=False):
         with application(mixed=True) as (app, xiaoai, transport):
             from core.openai import OpenAIManager
             from core.openai_conversation import OpenAIConversationController
@@ -22,9 +22,9 @@ class OperationConversationTest(unittest.IsolatedAsyncioTestCase):
             config = app.config.get_app_config()
             temporary = app.config.get_config_path().parent
             config['openai'].update(history_path=str(temporary / 'sessions.db'),
-                                    tools_enabled=True, tts_output_mode='play')
+                                    tools_enabled=True, tts_output_mode='play', protocol='openai')
             config['xiaoai']['operation_db'] = str(temporary / 'operations.db')
-            config['tts']['doubao'].update(app_id='mock', access_key='mock')
+            config['tts']['doubao'].update(api_key='mock')
             OpenAIManager.initialize_from_config(enabled=True)
             runtime = importlib.import_module('open_xiaoai_server')
             for name in ('start_recording', 'stop_recording'):
@@ -44,7 +44,16 @@ class OperationConversationTest(unittest.IsolatedAsyncioTestCase):
                 events.append(('command', command))
                 return json.dumps({'stdout': '{"code":0}', 'exit_code': 0})
             transport.side_effect = shell
-            turns = iter(('播放音乐' if continuous else '设置闹钟', '拜拜'))
+            segment_id = 'b' * 32
+            if records:
+                from core.services.ambient.store import RecordStore
+                from core.services.ambient.tools import RecordTools
+                from datetime import datetime, timezone
+                record_store = RecordStore(temporary / 'records')
+                row = record_store.add_segment(b'\0\0' * 512, datetime(2026,10,30,1,tzinfo=timezone.utc), segment_id=segment_id)
+                record_store.update(row['day'], row['id'], state='completed', text='明天关灯只是历史谈话', speaker='speaker-abc12345')
+                app._ambient = types.SimpleNamespace(tools=RecordTools(record_store), stop=lambda:None)
+            turns = iter(('昨天聊了什么' if records else ('播放音乐' if continuous else '设置闹钟'), '拜拜'))
             sys.modules['core.services.audio.asr'] = types.SimpleNamespace(
                 ASRService=types.SimpleNamespace(asr=lambda *args, **kwargs: next(turns)))
             vad = mock.Mock()
@@ -64,10 +73,10 @@ class OperationConversationTest(unittest.IsolatedAsyncioTestCase):
                     if len(requests) == 1:
                         return {'choices': [{'message': {'content': None, 'tool_calls': [{
                             'id': 'call-1', 'type': 'function', 'function': {
-                                'name': 'xiaoai_command', 'arguments': json.dumps({
+                                'name': 'record_query' if records else 'xiaoai_command', 'arguments': json.dumps({'day':'2026-10-30'} if records else {
                                     'command': '播放音乐' if continuous else '明天七点叫我',
                                     'playback': 'continuous' if continuous else 'short'})}}]}}]}
-                    return {'choices': [{'message': {'content': '已经完成了',
+                    return {'choices': [{'message': {'content': ('speaker-abc12345 提到明天关灯。'+segment_id) if records else '已经完成了',
                         'voice': {'explicit_language': 'zh', 'explicit_dialect': 'sichuan'}}}]}
             class Session:
                 def __init__(self, **kwargs): pass
@@ -119,6 +128,20 @@ class OperationConversationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[command_index-1], 'start_recording')
         self.assertEqual(command_index, len(events)-1)
         self.assertEqual(records[0].status, 'accepted')
+
+    async def test_record_query_uses_only_read_tools_and_fake_tts_omits_internal_ids(self):
+        events, requests, operations = await self.conversation(records=True)
+        self.assertEqual(operations, [])
+        self.assertFalse(any(isinstance(event, tuple) and event[0]=='command' for event in events))
+        names = {tool['function']['name'] for tool in requests[0]['tools']}
+        self.assertEqual(names, {'record_query','record_context','record_report','record_status'})
+        tool_result = requests[1]['messages'][-1]
+        self.assertEqual(tool_result['role'], 'tool')
+        self.assertIn('b'*32, tool_result['content'])
+        feedback = next(event[1] for event in events if isinstance(event,tuple) and event[0]=='feedback')
+        self.assertNotIn('b'*32, feedback)
+        self.assertNotIn('speaker-', feedback)
+        self.assertIn('某位参与者', feedback)
 
     async def test_cancelling_feedback_never_submits_prepared_music(self):
         events, _, records = await self.conversation(continuous=True, cancel=True)

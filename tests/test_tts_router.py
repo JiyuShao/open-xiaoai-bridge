@@ -87,6 +87,7 @@ class BackendTTSRoutingTest(unittest.IsolatedAsyncioTestCase):
             context_text="请温柔回答",
             explicit_language="zh",
             explicit_dialect="sichuan",
+            speed=0.8,
         )
         with patch.object(
             router_module.open_xiaoai_server,
@@ -105,6 +106,7 @@ class BackendTTSRoutingTest(unittest.IsolatedAsyncioTestCase):
         tts_play.assert_not_awaited()
         self.assertEqual("zh_female_vv_uranus_bigtts", records[0]["speaker"])
         self.assertEqual("sichuan", records[0]["explicit_dialect"])
+        self.assertEqual(0.8, records[0]["speed"])
 
     async def test_record_sink_failure_does_not_fallback_to_native_playback(self):
         speaker = unittest.mock.MagicMock()
@@ -149,7 +151,7 @@ class BackendTTSRoutingTest(unittest.IsolatedAsyncioTestCase):
         speaker.play = AsyncMock(return_value=True)
         records = []
         config_manager = types.SimpleNamespace(
-            get_app_config=lambda *_args: {"app_id": "", "access_key": ""},
+            get_app_config=lambda *_args: {"api_key": ""},
         )
         with patch.object(router_module.ConfigManager, "instance", return_value=config_manager), \
              patch("core.ref.get_speaker", return_value=speaker):
@@ -169,8 +171,7 @@ class BackendTTSRoutingTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_doubao_forwards_voice_directive_to_native_path(self):
         config = {
-            "app_id": "test-app",
-            "access_key": "test-key",
+            "api_key": "test-key",
             "default_speaker": "zh_female_vv_uranus_bigtts",
             "stream": False,
         }
@@ -182,6 +183,7 @@ class BackendTTSRoutingTest(unittest.IsolatedAsyncioTestCase):
             explicit_language="zh",
             explicit_dialect="sichuan",
             emotion="warm",
+            speed=1.2,
         )
         with patch.object(
             router_module.ConfigManager, "instance", return_value=config_manager
@@ -199,9 +201,13 @@ class BackendTTSRoutingTest(unittest.IsolatedAsyncioTestCase):
                     voice_directive=directive,
                 )
         kwargs = tts_play.await_args.kwargs
+        self.assertEqual("test-key", kwargs["api_key"])
+        self.assertNotIn("app_id", kwargs)
+        self.assertNotIn("access_key", kwargs)
         self.assertEqual("zh", kwargs["explicit_language"])
         self.assertEqual("sichuan", kwargs["explicit_dialect"])
         self.assertEqual(["请用温柔、自然的语气回答"], kwargs["context_texts"])
+        self.assertEqual(1.2, kwargs["speed"])
         self.assertEqual("warm", kwargs["emotion"])
 
     async def test_openclaw_delegates_to_shared_router(self):

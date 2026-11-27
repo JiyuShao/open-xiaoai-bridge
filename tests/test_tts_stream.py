@@ -53,18 +53,16 @@ def get_arg(name: str, default=None):
 
 def build_tts() -> DoubaoTTS:
     tts_config = APP_CONFIG.get("tts", {}).get("doubao", {})
-    app_id = tts_config.get("app_id")
-    access_key = tts_config.get("access_key")
+    api_key = tts_config.get("api_key")
     speaker = get_arg("--speaker-id", tts_config.get("default_speaker", "zh_female_vv_uranus_bigtts"))
     resource_id = get_arg("--resource-id")
     audio_format = get_arg("--format", tts_config.get("audio_format", "mp3"))
 
-    if not app_id or not access_key:
-        raise RuntimeError("请先在 config.py 中配置豆包 app_id / access_key")
+    if not api_key:
+        raise RuntimeError("请在 .env.services 中设置 DOUBAO_TTS_API_KEY 并注入进程")
 
     return DoubaoTTS(
-        app_id=app_id,
-        access_key=access_key,
+        api_key=api_key,
         speaker=speaker,
         resource_id=resource_id,
         audio_format=audio_format,
@@ -84,8 +82,7 @@ async def main() -> None:
 
     result = await open_xiaoai_server.tts_stream_collect(
         TEXT,
-        app_id=tts.app_id,
-        access_key=tts.access_key,
+        api_key=tts.api_key,
         resource_id=tts.resource_id,
         speaker=tts.speaker,
         format=tts.audio_format,

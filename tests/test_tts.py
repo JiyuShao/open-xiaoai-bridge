@@ -92,11 +92,10 @@ def play_audio(audio_data: bytes):
 def get_tts():
     """Initialize TTS from config."""
     tts_config = APP_CONFIG.get("tts", {}).get("doubao", {})
-    app_id = tts_config.get("app_id")
-    access_key = tts_config.get("access_key")
+    api_key = tts_config.get("api_key")
     speaker = tts_config.get("default_speaker", "zh_female_cancan_mars_bigtts")
 
-    if not app_id or not access_key:
+    if not api_key:
         print("错误: 请先配置豆包 API 凭证")
         sys.exit(1)
 
@@ -113,7 +112,7 @@ def get_tts():
         if idx + 1 < len(sys.argv):
             resource_id = sys.argv[idx + 1]
 
-    return DoubaoTTS(app_id=app_id, access_key=access_key, speaker=speaker, resource_id=resource_id), tts_config
+    return DoubaoTTS(api_key=api_key, speaker=speaker, resource_id=resource_id), tts_config
 
 
 def fetch_encoded_audio(
@@ -134,20 +133,14 @@ def fetch_encoded_audio(
         context_texts=context_texts,
         emotion=emotion,
     )
-    headers = {
-        "X-Api-App-Id": tts.app_id,
-        "X-Api-Access-Key": tts.access_key,
-        "X-Api-Resource-Id": tts.resource_id,
-        "Content-Type": "application/json",
-        "Connection": "keep-alive",
-    }
+    headers = tts.request_headers()
 
     response = requests.post(tts.api_url, headers=headers, json=payload, stream=True, timeout=60)
     if response.status_code >= 400:
-        body = response.text[:500]
+        response.close()
         raise RuntimeError(
             f"TTS request failed: HTTP {response.status_code}, resource_id={tts.resource_id}, "
-            f"speaker={tts.speaker}, body={body}"
+            f"speaker={tts.speaker}"
         )
 
     encoded_audio = bytearray()
@@ -163,7 +156,7 @@ def fetch_encoded_audio(
             if data.get("code", 0) == 20000000:
                 break
             if data.get("code", 0) > 0:
-                raise RuntimeError(f"TTS API Error {data.get('code')}: {data.get('message')}")
+                raise RuntimeError(f"TTS API Error {data.get('code')}")
     finally:
         response.close()
 
