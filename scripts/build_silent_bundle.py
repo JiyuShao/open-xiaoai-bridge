@@ -4,7 +4,7 @@ from pathlib import Path
 import tarfile
 from core.utils.logger import logger
 
-SOURCES=('core','scripts','tests','skills','profiles','native/src','native/Cargo.toml',
+SOURCES=('core','scripts','tests','skills','profiles','native/src','native/Cargo.toml','Cargo.toml','Cargo.lock',
          'config.py','config.doubao-test.py','config.mixed-wake.py','config.native-wake.py',
          'main.py','pyproject.toml','Dockerfile','README.md','docker-compose.doubao-validation.yml')
 

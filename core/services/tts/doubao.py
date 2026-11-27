@@ -3,9 +3,11 @@ Doubao (ByteDance Volcano Engine) TTS Service
 """
 
 import json
+import uuid
 from typing import Any
 
 from core.utils.config import ConfigManager
+from core.services.tts.voice import VoiceDirective
 
 
 class DoubaoTTS:
@@ -459,15 +461,13 @@ class DoubaoTTS:
 
     def __init__(
         self,
-        app_id: str,
-        access_key: str,
+        api_key: str,
         resource_id: str | None = None,
         speaker: str = "zh_female_cancan_mars_bigtts",
         api_url: str = DEFAULT_URL,
         audio_format: str | None = None,
     ):
-        self.app_id = app_id
-        self.access_key = access_key
+        self.api_key = api_key
         self.speaker = speaker
         self.api_url = api_url
         # Auto-detect resource_id based on speaker if not provided
@@ -490,6 +490,15 @@ class DoubaoTTS:
             )
         except Exception:
             self.auto_pcm_max_chars = self.DEFAULT_AUTO_PCM_MAX_CHARS
+
+    def request_headers(self) -> dict[str, str]:
+        """生成官方 API Key 鉴权请求头；调用方不得记录返回值。"""
+        return {
+            "X-Api-Key": self.api_key,
+            "X-Api-Resource-Id": self.resource_id,
+            "X-Api-Request-Id": str(uuid.uuid4()),
+            "Content-Type": "application/json",
+        }
 
     @classmethod
     def _detect_resource_id(cls, speaker: str) -> str:
@@ -521,13 +530,17 @@ class DoubaoTTS:
     ) -> dict:
         """构建请求参数"""
         additions: dict[str, Any] = {
-            "explicit_language": explicit_language or "zh",
+            "explicit_language": "zh-cn" if explicit_language in (None, "", "zh") else explicit_language,
             "disable_markdown_filter": True,
         }
         if explicit_dialect:
             additions["explicit_dialect"] = explicit_dialect
-        if enable_timestamp:
-            additions["enable_timestamp"] = True
+
+        # 2.0 的自然语言语气指令属于 additions，不是 req_params 顶层。
+        if self.resource_id == "seed-tts-2.0":
+            contexts = context_texts or VoiceDirective(emotion=emotion).context_texts()
+            if contexts:
+                additions["context_texts"] = contexts
 
         req_params: dict[str, Any] = {
             "text": text,
@@ -535,20 +548,14 @@ class DoubaoTTS:
             "audio_params": {
                 "format": format,
                 "sample_rate": sample_rate,
-                "enable_timestamp": enable_timestamp,
-                "speed": speed,
+                "enable_subtitle": enable_timestamp,
+                "speech_rate": max(-50, min(100, round((speed - 1.0) * 100))),
             },
             "additions": json.dumps(additions),
         }
 
-        # Only add context_texts for 2.0 speakers (only the first value is effective)
-        if context_texts and self.resource_id == "seed-tts-2.0":
-            # context_texts should be a list of strings, e.g., ["你可以说慢一点吗？"]
-            if isinstance(context_texts, list) and len(context_texts) > 0:
-                req_params["context_texts"] = context_texts
-
         # Add emotion parameter if provided (only supported by certain speakers)
-        if emotion:
+        if emotion and self.resource_id != "seed-tts-2.0":
             req_params["audio_params"]["emotion"] = emotion
 
         # Use seed-tts-1.1 for 1.0 speakers: better quality and lower latency

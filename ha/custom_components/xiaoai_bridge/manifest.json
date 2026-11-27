@@ -1,0 +1,11 @@
+{
+  "domain": "xiaoai_bridge",
+  "name": "XiaoAI Bridge",
+  "version": "0.1.0",
+  "documentation": "https://github.com/JiyuShao/open-xiaoai-bridge",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["http"],
+  "iot_class": "local_poll",
+  "requirements": []
+}

@@ -7,6 +7,7 @@ from core.ref import (
     get_xiaozhi,
 )
 from core.services.protocols.typing import AbortReason
+from core.services.audio.barge_in import resolve_barge_in_capability
 from core.utils.config import ConfigManager
 from core.utils.logger import logger
 
@@ -24,6 +25,8 @@ class WakeupSessionManager:
         self._qwenpaw_task: asyncio.Task | None = None
         self._mixed_transition = asyncio.Lock()
         self._xiaozhi_future: asyncio.Future | None = None
+        self._mixed_led_task: asyncio.Task | None = None
+        self._defer_music_resume = False
 
     def _get_loop(self):
         app = get_app()
@@ -31,6 +34,26 @@ class WakeupSessionManager:
             return app.loop
         from core.xiaoai import XiaoAI
         return XiaoAI.async_loop
+
+    async def _suspend_music_for_conversation(self):
+        app = get_app()
+        music = getattr(app, "music_service", None) if app else None
+        if music is None:
+            return
+        try:
+            await music.suspend_for_conversation()
+        except Exception as exc:
+            logger.debug(f"[Wakeup] Music pause handoff unavailable: {type(exc).__name__}")
+
+    async def _resume_music_after_conversation(self):
+        app = get_app()
+        music = getattr(app, "music_service", None) if app else None
+        if music is None:
+            return
+        try:
+            await music.resume_after_conversation()
+        except Exception as exc:
+            logger.debug(f"[Wakeup] Music resume handoff unavailable: {type(exc).__name__}")
 
     async def _stop_device_playback(self):
         """Stop all audio playback on the device and restart recording.
@@ -136,12 +159,21 @@ class WakeupSessionManager:
             return False
         async with self._mixed_transition:
             if self._openai_task and not self._openai_task.done():
-                if routes[text] == "openai" or not self._openai_controller.is_listening:
+                capability = resolve_barge_in_capability(self.config.get_app_config())
+                controller = self._openai_controller
+                if routes[text] == "openai":
+                    return False
+                if controller.is_playing:
+                    if not capability.allowed:
+                        return False
+                elif not controller.is_listening:
                     return False
             await self._stop_mixed_conversation()
             if routes[text] == "native":
                 return await native_wake.wakeup(get_speaker(), text, source)
+            await self._suspend_music_for_conversation()
             await self.reset_all_sessions()
+            await self._show_mixed_wakeup_feedback()
             from core.openai import OpenAIManager
             from core.openai_conversation import OpenAIConversationController
             OpenAIManager.set_session_key(self.config.get_app_config("openai.session_key"))
@@ -150,6 +182,87 @@ class WakeupSessionManager:
             self._openai_controller = controller
             self._openai_task = asyncio.create_task(self._run_mixed_conversation(controller))
             return True
+
+    async def _show_mixed_wakeup_feedback(self) -> None:
+        """Keep Hermes' device-side LED cue on for the active conversation.
+
+        LX06 firmware can replace a custom LED pattern with a short volume
+        indicator when a hardware volume key is pressed.  Reapply the
+        allowlisted pattern during the session so that the conversation cue
+        returns without entering the native XiaoAI wake state.
+        """
+        feedback = self.config.get_app_config("wakeup.feedback", {})
+        if not isinstance(feedback, dict) or not feedback.get("led", False):
+            return
+        speaker = get_speaker()
+        set_led = getattr(speaker, "set_led_feedback", None)
+        if speaker is None or set_led is None:
+            logger.debug("[Wakeup] Hermes LED feedback unavailable")
+            return
+        try:
+            accepted = await set_led(
+                pattern=feedback.get("pattern", "2"),
+                enabled=True,
+            )
+            if not accepted:
+                logger.debug("[Wakeup] Hermes LED feedback not accepted by device")
+                return
+            old_task = self._mixed_led_task
+            if old_task and not old_task.done():
+                old_task.cancel()
+            try:
+                refresh = max(0.2, float(feedback.get("refresh_seconds", 0.8)))
+            except (TypeError, ValueError):
+                refresh = 0.8
+            self._mixed_led_task = asyncio.create_task(
+                self._refresh_mixed_wakeup_feedback(speaker, feedback, refresh)
+            )
+        except Exception as exc:
+            # LED feedback is advisory; a missing vendor command must not
+            # prevent the Hermes conversation from starting.
+            logger.debug(
+                f"[Wakeup] Hermes LED feedback failed: {type(exc).__name__}"
+            )
+
+    async def _refresh_mixed_wakeup_feedback(self, speaker, feedback, refresh: float) -> None:
+        """Reapply the LED cue after firmware UI actions replace it."""
+        try:
+            while True:
+                await asyncio.sleep(refresh)
+                await speaker.set_led_feedback(
+                    pattern=feedback.get("pattern", "2"),
+                    enabled=True,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug(
+                f"[Wakeup] Hermes LED refresh failed: {type(exc).__name__}"
+            )
+
+    async def _hide_mixed_wakeup_feedback(self) -> None:
+        """Turn off the Hermes LED cue after the conversation ends."""
+        refresh_task = self._mixed_led_task
+        self._mixed_led_task = None
+        if refresh_task and not refresh_task.done():
+            refresh_task.cancel()
+            try:
+                await refresh_task
+            except asyncio.CancelledError:
+                pass
+        feedback = self.config.get_app_config("wakeup.feedback", {})
+        if not isinstance(feedback, dict) or not feedback.get("led", False):
+            return
+        speaker = get_speaker()
+        set_led = getattr(speaker, "set_led_feedback", None)
+        if speaker is None or set_led is None:
+            return
+        try:
+            await set_led(pattern=feedback.get("pattern", "2"), enabled=False)
+        except Exception as exc:
+            logger.debug(
+                f"[Wakeup] Hermes LED feedback cleanup failed: {type(exc).__name__}"
+            )
 
     async def _run_mixed_conversation(self, controller):
         kws = get_kws()
@@ -162,6 +275,7 @@ class WakeupSessionManager:
         except Exception as exc:
             logger.error(f"[Wakeup] 混合会话失败: {type(exc).__name__}")
         finally:
+            await self._hide_mixed_wakeup_feedback()
             controller.stop()
             from core.ref import get_vad
             vad = get_vad()
@@ -175,6 +289,8 @@ class WakeupSessionManager:
             except Exception as exc:
                 logger.warning(f"[Wakeup] 恢复录音失败: {type(exc).__name__}")
             finally:
+                if not self._defer_music_resume:
+                    await self._resume_music_after_conversation()
                 if self._openai_controller is controller:
                     self._openai_controller = None
                     self._openai_task = None
@@ -197,6 +313,41 @@ class WakeupSessionManager:
                 return
             await self._stop_mixed_conversation()
             await self._stop_device_playback()
+
+    async def end_conversation(self) -> dict[str, bool]:
+        """Explicitly end Hermes mixed mode and clean every owned resource."""
+        async with self._mixed_transition:
+            controller = self._openai_controller
+            task = self._openai_task
+            active_before = bool(
+                (controller and controller.is_active())
+                or (task and not task.done())
+            )
+            if not active_before:
+                return {"ended": False, "active_before": False, "already_idle": True}
+
+            self._defer_music_resume = True
+            try:
+                if controller and controller.is_active():
+                    controller.stop()
+                if task and not task.done() and task is not asyncio.current_task():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+                # The runner normally performs these actions in finally; repeat
+                # them here for a task cancelled before its runner started or for
+                # playback handed off to a device.
+                await self._hide_mixed_wakeup_feedback()
+                await self._stop_device_playback()
+                await self._resume_music_after_conversation()
+                kws = get_kws()
+                if kws:
+                    kws.resume()
+                self._openai_controller = None
+                self._openai_task = None
+                return {"ended": True, "active_before": True, "already_idle": False}
+            finally:
+                self._defer_music_resume = False
 
     async def wakeup(self, text, source):
         before_wakeup = self.config.get_app_config("wakeup.before_wakeup")

@@ -9,20 +9,71 @@ use tokio_stream::StreamExt;
 const DEFAULT_URL: &str = "https://openspeech.bytedance.com/api/v3/tts/unidirectional";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn payload(resource: &str, context: Option<Vec<String>>, emotion: Option<String>) -> Value {
+        DoubaoStreamClient::new("test-key".into(), resource.into(), "test-speaker".into())
+            .build_payload(
+                "很高兴见到你",
+                "pcm",
+                24000,
+                1.0,
+                context,
+                emotion,
+                None,
+                None,
+            )
+    }
+
+    #[test]
+    fn vivi_instruction_belongs_to_additions_and_overrides_emotion() {
+        let body = payload(
+            "seed-tts-2.0",
+            Some(vec!["请平静地说".into()]),
+            Some("happy".into()),
+        );
+        let params = &body["req_params"];
+        let additions: Value = serde_json::from_str(params["additions"].as_str().unwrap()).unwrap();
+        assert_eq!(additions["context_texts"], json!(["请平静地说"]));
+        assert!(params.get("context_texts").is_none());
+        assert!(params["audio_params"].get("emotion").is_none());
+    }
+
+    #[test]
+    fn vivi_emotion_alone_gets_a_natural_language_instruction() {
+        let body = payload("seed-tts-2.0", None, Some("happy".into()));
+        let additions: Value =
+            serde_json::from_str(body["req_params"]["additions"].as_str().unwrap()).unwrap();
+        assert!(additions["context_texts"][0]
+            .as_str()
+            .unwrap()
+            .contains("happy"));
+    }
+
+    #[test]
+    fn legacy_voice_keeps_the_emotion_parameter() {
+        let body = payload("seed-tts-1.0", None, Some("happy".into()));
+        let params = &body["req_params"];
+        let additions: Value = serde_json::from_str(params["additions"].as_str().unwrap()).unwrap();
+        assert_eq!(params["audio_params"]["emotion"], "happy");
+        assert!(additions.get("context_texts").is_none());
+    }
+}
+
 /// Doubao TTS client
 pub struct DoubaoStreamClient {
-    app_id: String,
-    access_key: String,
+    api_key: String,
     resource_id: String,
     speaker: String,
     api_url: String,
 }
 
 impl DoubaoStreamClient {
-    pub fn new(app_id: String, access_key: String, resource_id: String, speaker: String) -> Self {
+    pub fn new(api_key: String, resource_id: String, speaker: String) -> Self {
         Self {
-            app_id,
-            access_key,
+            api_key,
             resource_id,
             speaker,
             api_url: DEFAULT_URL.to_string(),
@@ -41,22 +92,37 @@ impl DoubaoStreamClient {
         explicit_dialect: Option<String>,
     ) -> Value {
         let mut additions = json!({
-            "explicit_language": explicit_language.as_deref().unwrap_or("zh"),
+            "explicit_language": match explicit_language.as_deref() { Some("zh") | None => "zh-cn", Some(language) => language },
             "disable_markdown_filter": true,
         });
         if let Some(dialect) = explicit_dialect {
             additions["explicit_dialect"] = json!(dialect);
         }
+        if self.resource_id == "seed-tts-2.0" {
+            let contexts = context_texts.filter(|ctx| !ctx.is_empty()).or_else(|| {
+                emotion.as_ref().map(|emo| {
+                    vec![format!(
+                        "请用明显的{}情绪语气说话，保持自然和当前音量。",
+                        emo
+                    )]
+                })
+            });
+            if let Some(ctx) = contexts {
+                additions["context_texts"] = json!(ctx);
+            }
+        }
 
         let mut audio_params = json!({
             "format": format,
             "sample_rate": sample_rate,
-            "enable_timestamp": false,
-            "speed": speed,
+            "enable_subtitle": false,
+            "speech_rate": ((speed - 1.0) * 100.0).round().clamp(-50.0, 100.0) as i32,
         });
 
-        if let Some(ref emo) = emotion {
-            audio_params["emotion"] = json!(emo);
+        if self.resource_id != "seed-tts-2.0" {
+            if let Some(ref emo) = emotion {
+                audio_params["emotion"] = json!(emo);
+            }
         }
 
         let mut req_params = json!({
@@ -65,14 +131,6 @@ impl DoubaoStreamClient {
             "audio_params": audio_params,
             "additions": additions.to_string(),
         });
-
-        if self.resource_id == "seed-tts-2.0" {
-            if let Some(ref ctx) = context_texts {
-                if !ctx.is_empty() {
-                    req_params["context_texts"] = json!(ctx);
-                }
-            }
-        }
 
         if self.resource_id == "seed-tts-1.0" {
             req_params["model"] = json!("seed-tts-1.1");
@@ -107,11 +165,8 @@ impl DoubaoStreamClient {
         } else if code == 20000000 {
             Ok(None)
         } else {
-            let msg = data
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            Err(format!("API error code {}: {}", code, msg))
+            // 不回传供应商原始消息，避免日志或 API 响应泄露凭据。
+            Err(format!("TTS API error code {}", code))
         }
     }
 
@@ -167,6 +222,7 @@ impl DoubaoStreamClient {
 
         let client = Client::builder()
             .timeout(REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("Client build error: {}", e))?;
 
@@ -183,8 +239,8 @@ impl DoubaoStreamClient {
 
         let response = client
             .post(&self.api_url)
-            .header("X-Api-App-Id", &self.app_id)
-            .header("X-Api-Access-Key", &self.access_key)
+            .header("X-Api-Key", &self.api_key)
+            .header("X-Api-Request-Id", uuid::Uuid::new_v4().to_string())
             .header("X-Api-Resource-Id", &self.resource_id)
             .header("Content-Type", "application/json")
             .header("Connection", "keep-alive")
@@ -195,11 +251,10 @@ impl DoubaoStreamClient {
 
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
             if let Some(ready_tx) = ready_tx {
-                let _ = ready_tx.send(Err(format!("API returned status {}: {}", status, body)));
+                let _ = ready_tx.send(Err(format!("TTS API returned status {}", status)));
             }
-            return Err(format!("API returned status {}: {}", status, body));
+            return Err(format!("TTS API returned status {}", status));
         }
 
         let byte_stream = response.bytes_stream();
@@ -280,6 +335,7 @@ impl DoubaoStreamClient {
 
         let client = Client::builder()
             .timeout(REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("Client build error: {}", e))?;
 
@@ -296,8 +352,8 @@ impl DoubaoStreamClient {
 
         let response = client
             .post(&self.api_url)
-            .header("X-Api-App-Id", &self.app_id)
-            .header("X-Api-Access-Key", &self.access_key)
+            .header("X-Api-Key", &self.api_key)
+            .header("X-Api-Request-Id", uuid::Uuid::new_v4().to_string())
             .header("X-Api-Resource-Id", &self.resource_id)
             .header("Content-Type", "application/json")
             .header("Connection", "keep-alive")
@@ -308,8 +364,7 @@ impl DoubaoStreamClient {
 
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(format!("API returned status {}: {}", status, body));
+            return Err(format!("TTS API returned status {}", status));
         }
 
         let byte_stream = response.bytes_stream();

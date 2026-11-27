@@ -101,6 +101,43 @@ class HomeAssistantClient:
             raise ValueError('invalid_home_assistant_service_data')
         return await self._request('POST', f'/api/services/{domain}/{service}', data)
 
+    async def music_search(self, query: str):
+        """Query the optional xiaoai_bridge Music Assistant adapter in HA.
+
+        Music Assistant credentials and provider state stay in HA/MA.  The
+        Bridge only receives a bounded list of candidates and never sends a
+        provider token or cookie to this method.
+        """
+        if not isinstance(query, str) or not query.strip() or len(query) > 256:
+            raise ValueError('music_search_query_invalid')
+        return await self._request(
+            'POST', '/api/xiaoai_bridge/music/search', {'query': query.strip()}
+        )
+
+    async def music_queue(self, action: str, payload: dict[str, Any]):
+        """Resolve a queue action through HA/Music Assistant.
+
+        ``payload`` is intentionally limited by the caller to public track
+        metadata plus a temporary HTTP URL.  The endpoint may return a fresh
+        URL or an operation status; it must never return credentials.
+        """
+        if action not in {'enqueue', 'next', 'previous', 'pause', 'resume', 'stop', 'volume', 'status', 'items', 'shuffle', 'repeat'}:
+            raise ValueError('music_queue_action_invalid')
+        if not isinstance(payload, dict):
+            raise ValueError('music_queue_payload_invalid')
+        return await self._request(
+            'POST', '/api/xiaoai_bridge/music/queue',
+            {**payload, 'action': action},
+        )
+
+    async def music_library(self, action: str, payload: dict[str, Any]):
+        if action not in {'playlists', 'playlist_search', 'playlist_tracks', 'toplists', 'toplist_tracks'}:
+            raise ValueError('music_library_action_invalid')
+        if not isinstance(payload, dict):
+            raise ValueError('music_library_payload_invalid')
+        return await self._request('POST', '/api/xiaoai_bridge/music/library',
+                                   {**payload, 'action': action})
+
 
 class HomeAssistantService:
     ACTIONS = {'light':('turn_on','turn_off'), 'switch':('turn_on','turn_off'),
@@ -187,6 +224,20 @@ class HomeAssistantService:
         return [{'entity_id':entity_id,'actions':[action for action in self.ACTIONS.get(entity_id.split('.')[0],())
                  if action in available.get(entity_id.split('.')[0],{})]} for entity_id in self.allowed]
 
+    async def music_search(self, query: str):
+        return await self.client.music_search(query)
+
+    async def music_queue(self, action: str, payload: dict[str, Any]):
+        if self.read_only and action not in {'status', 'items'}:
+            # Queue mutations are performed by Music Assistant, but the
+            # Bridge must not accidentally turn HA read-only mode into a
+            # device-control bypass.
+            raise ValueError('home_assistant_read_only')
+        return await self.client.music_queue(action, payload)
+
+    async def music_library(self, action: str, payload: dict[str, Any]):
+        return await self.client.music_library(action, payload)
+
     def is_high_risk(self, entity_id):
         meta=self._entity(entity_id)
         return entity_id.split('.')[0] in ('lock','climate') or meta.get('risk')=='high' or any(word in meta['name'] for word in ('燃气','热水器','取暖器','门锁'))
@@ -213,9 +264,9 @@ class HomeAssistantService:
         elif explicit_native:
             selected = 'native'
         else:
-            if not isinstance(meta.get('native'),bool):
-                return {'status':'needs_info','message':'目标路径尚不明确，请指定原生小爱或Home Assistant'}
-            selected = 'native' if meta['native'] else 'home_assistant'
+            # 默认走受控 HA/Bridge 语义工具。原生小爱只接受用户明确指定，
+            # 避免因为实体元数据被标记为 native 就绕过 HA 的状态回读和审计。
+            selected = 'home_assistant'
         if selected == 'native' and meta.get('native') is not True:
             return {'status':'needs_info','message':'没有已知原生能力映射，请确认目标路径'}
         payload={'entity_id':entity_id,'action':action,'data':data,'route':selected}

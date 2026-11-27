@@ -1,40 +1,58 @@
 ---
 name: xiaoai-bridge
-description: 提交原生小爱指令、播报通知、查询音箱状态或打断播放时使用本项目的受控 HTTP 工具，并查询持久化操作记录。
+description: 播放音乐、查询歌曲/个人歌单/榜单、控制队列或小爱音量；控制 HA 设备、查询设备历史、管理场景/自动化/定时任务/提醒；提交原生小爱指令、主动播报、查询音箱状态、打断播放或结束对话；查询操作记录或用户明确要求的谈话记录时使用。音乐默认经 Bridge 在 Music Assistant 播放。
+required_environment_variables:
+  - name: OPENXIAOAI_BASE_URL
+    prompt: 由部署环境注入的 Bridge 地址
+  - name: OPEN_XIAOAI_TOKEN
+    prompt: 由部署环境注入的认证凭据，不发送到聊天
 ---
 
 # XiaoAI Bridge
 
-通过 `tools/xiaoai-bridge` 调用语义接口。正式动作名为 `xiaoai_command`、`xiaoai_announce`、`xiaoai_status`、`xiaoai_interrupt`。先确认 `OPENXIAOAI_BASE_URL` 指向本次授权的 Bridge；测试必须指向隔离的假服务，不继承生产工具或音箱连接。缺省地址为本机 `http://127.0.0.1:9092`，不是测试隔离的保证。
+通过本目录的 `tools/xiaoai-bridge` 使用音箱和家庭能力。普通聊天按当前通道回复；
+Bridge 语音请求的回复会自动播报，主动调用播报工具仅用于用户要求的额外通知。
 
-## 执行步骤
+## 执行流程
 
-1. 普通聊天由对话层自动播报，不为每句回复调用工具。操作请求先确定目标和路径；明确低风险请求直接执行，高风险、歧义、跨设备或后台规则请求先确认。HA 能力在后续任务接入，本工具目前只提交原生请求，不能同时向两条路径发令。
-2. 每次新的有意动作生成一个请求 ID，使用当前 session 标识提交。原生指令固定静默，由发起请求的助手反馈。原生反馈抑制尚待真机验证。
-3. 读取返回的 `operation.status`、`confirmation`、`response` 和 `message`。`accepted` 只代表接口受理；原生指令和播报均不能仅据此报告业务完成。`completed` 目前仅用于读取本地缓存状态（`confirmation=cached_status`、`response.cached=true`），不证明设备在线或实时状态。
-4. 超时、断线、取消或重启后的 `unknown` 不自动重试。通过原请求 ID 查询记录；重复投递沿用原 ID，新的有意操作使用新 ID。同 ID 携带不同参数会拒绝，不会发送第二次。
+1. 在 skill 工具返回的绝对目录执行 `./tools/xiaoai-bridge tool_list`，以实际返回的工具和
+   schema 确认能力；按下方任务指引读取对应参考文件。工具缺失时报告当前不可用，
+   不凭旧对话或历史快照猜测，也不自行安装、重启或切换音源。
+2. 默认音乐走 MA，设备控制走 HA；用户明确要求原生小爱时按原生入口处理。
+   同一意图只选一条执行路径。低风险且目标明确的操作直接执行；目标有歧义先澄清，
+   高风险操作先确认。跨设备本身不额外要求确认。场景、自动化和定时任务的创建、
+   修改、删除按提案与下一轮确认流程执行。
+3. 业务能力使用 `tool_call <工具名> '<JSON对象>' --request-id <唯一ID>`。
+   每个新动作使用新 ID；同一请求重复投递保留原 ID 与参数。确认工具还需用
+   `--user-text` 传用户当前原话。下方列出的专用 CLI 是少数例外，参数通过其 `--help` 查询。
+   用户文字经 JSON 编码并作为单个参数传递，包含引号或 shell 字符时使用安全参数传递，
+   不把原文直接拼入 shell 命令。
+4. 阅读返回的业务状态与证据后反馈。`prepared` 表示尚未提交，`accepted` / `accepted_only`
+   只表示受理；依据实际回读与 `confirmation` 判断是否完成。`unknown`、超时或断线后
+   不自动重发，使用原请求 ID 查询 `operation`。部分成功按实际完成数量说明。
 
-## 调用
-
-在 skill 目录执行；将示例请求 ID 替换为本次唯一 ID。
+首次只读检查示例；将 ID 替换为本次唯一值：
 
 ```bash
-./tools/xiaoai-bridge xiaoai_command "打开客厅灯" --request-id req-123 --session-key agent:xiaoai-doubao:default
-./tools/xiaoai-bridge xiaoai_announce "收到" --request-id req-124 --context "请温柔地说" --timeout-ms 120000
-./tools/xiaoai-bridge xiaoai_status --session-key agent:xiaoai-doubao:default
-./tools/xiaoai-bridge xiaoai_interrupt --request-id req-125
-./tools/xiaoai-bridge operation req-123
-./tools/xiaoai-bridge operations --session-key agent:xiaoai-doubao:default
+./tools/xiaoai-bridge tool_list
+./tools/xiaoai-bridge tool_call ha_entities '{}' --request-id inspect-1
 ```
 
-`--help` 提供声音参数和诊断命令。工具使用 HTTP JSON 编码，保留指令中的引号和换行，不提供 shell、任意文件或 URL 播放。唤醒仅保留为 Bridge 内部调度 API，不作为 Hermes 自由调用的动作。
+## 按任务选择
 
-## 记录与证据
+| 用户请求 | 使用方式 |
+|---|---|
+| 搜歌、播放、个人歌单、榜单、队列、音量 | 阅读[音乐与音量](references/music.md)，使用 `music_*` |
+| HA 设备控制、状态/历史、场景、自动化、定时任务、提醒 | 阅读[家庭操作](references/operations.md)，使用实际提供的 HA 工具 |
+| 用户明确要求原生小爱、主动播报、音箱诊断、打断或结束对话 | 阅读[音箱专用入口](references/speaker.md)；播报、打断、结束对话使用专用 CLI |
+| 查询或删除某条操作记录，查询明确日期的谈话 | 阅读[记录查询](references/records.md)，使用专用 CLI |
 
-所有上述动作先落库再执行，记录保留至用户明确要求删除。`parameters.evidence=mock` 是假设备测试，`device_interface` 是设备接口返回；两者均不自动证明业务完成。查询、列表和删除属于记录管理，不产生音箱动作。
+## 结果与凭据
 
-仅在用户明确要求删除某条记录时执行 `./tools/xiaoai-bridge delete <request-id>`。在途记录不能删除；删除后该 ID 的去重保护也消失，不再用旧 ID 重试动作。
+退出码 0 也可能只是准备或受理成功；2 表示业务失败、拒绝或结果未知，1 表示请求失败。
+始终读取内层状态，顶层 `success` 不证明音箱已出声或设备动作已完成；缓存状态不证明在线。
+MA 队列与音箱实际状态冲突时分别说明，媒体状态未知不能解释成已停止。
 
-服务端凭据只从运行配置读取，工具请求不接受凭据。静默测试替换 TTS 和设备传输，不能仅靠 `silent=true` 判断隔离成立。真实 Hermes 的 profile 和工具权限仍需单独验证。
-
-此入口替代旧的 `xiaoai-tts`；`command`、`announce`、`tts`、`status`、`interrupt` 是同一语义工具的简写别名，不应配置成独立工具。
+运行地址和凭据由环境提供，缺失时报告配置不可用，由维护者处理。
+回复只包含用户需要的内容与可确认结果；凭据、Cookie、临时播放 URL、内部路径不进入回复。
+本入口不提供服务器 shell、固件修改或任意文件/URL 播放。

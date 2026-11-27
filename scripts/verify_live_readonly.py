@@ -34,6 +34,9 @@ def _normalize_hermes_url(value: str) -> tuple[str, str]:
 
 
 async def _hermes(base_url: str, api_key: str, model: str, chat_text: str | None) -> dict[str, Any]:
+    # Hermes 会忽略请求中的 tools=[]，仍可执行服务端工具；静默检查禁止聊天。
+    if chat_text is not None:
+        raise ValueError("当前 Hermes 接口无法按请求禁用服务端工具，静默检查不发送聊天请求")
     root_base, api_base = _normalize_hermes_url(base_url)
     timeout = aiohttp.ClientTimeout(total=30)
     async with aiohttp.ClientSession(timeout=timeout, headers=_headers(api_key)) as session:
@@ -43,23 +46,6 @@ async def _hermes(base_url: str, api_key: str, model: str, chat_text: str | None
                 result[name] = {"status": response.status, "ok": 200 <= response.status < 300}
                 if response.status >= 400:
                     raise RuntimeError(f"Hermes {name} HTTP {response.status}")
-        if chat_text is not None:
-            payload = {
-                "model": model,
-                "stream": False,
-                "messages": [
-                    {"role": "system", "content": "这是只读连通性测试。只回复测试结果，不调用工具、不执行任何操作。"},
-                    {"role": "user", "content": chat_text},
-                ],
-                "tools": [],
-            }
-            headers = {**_headers(api_key), "Content-Type": "application/json", "X-Hermes-Session-Key": "agent:xiaoai-doubao:readonly"}
-            async with session.post(api_base + "/chat/completions", json=payload, headers=headers) as response:
-                body = await response.json(content_type=None)
-                if response.status >= 400:
-                    raise RuntimeError(f"Hermes chat HTTP {response.status}")
-                choices = body.get("choices") if isinstance(body, dict) else None
-                result["chat"] = {"status": response.status, "has_reply": bool(choices)}
         return result
 
 
@@ -148,7 +134,7 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         "writes_attempted": 0,
         "audio_played": False,
         "limitations": [
-            "只验证真实服务读取与可选无工具聊天；不调用HA写接口、不调用Bridge、不播放音频",
+            "只验证真实服务读取；Hermes聊天未验证；不调用HA写接口、不调用Bridge、不播放音频",
             "设置 HA_HISTORY_ENTITY 后才会检查该实体过去24小时历史；未设置时不对历史作结论",
         ],
     }
@@ -157,7 +143,7 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--chat-text", help="可选的真实Hermes无工具连通性消息")
+    parser.add_argument("--chat-text", help="已禁用：当前Hermes无法按请求禁用服务端工具")
     args = parser.parse_args()
     try:
         print(json.dumps(asyncio.run(run(args)), ensure_ascii=False, indent=2))

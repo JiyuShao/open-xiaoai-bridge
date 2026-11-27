@@ -4,6 +4,8 @@
 import argparse
 import json
 import os
+from pathlib import Path
+import shlex
 import sys
 import urllib.error
 import urllib.parse
@@ -11,26 +13,74 @@ import urllib.request
 import uuid
 
 
+def runtime_value(name, default=''):
+    """Hermes skill 动态加载其运行环境；人工配置仍统一由部署端管理。"""
+    value = os.environ.get(name)
+    if value is not None:
+        return value
+    hermes_home = os.environ.get('HERMES_HOME')
+    if hermes_home:
+        path = Path(hermes_home) / '.env'
+        if path.is_file():
+            for line in path.read_text().splitlines():
+                line = line.strip()
+                if line.startswith('export '):
+                    line = line[7:].lstrip()
+                key, separator, candidate = line.strip().partition('=')
+                if separator and key.strip() == name:
+                    # 只解析单行字面值；不执行 shell、变量展开或命令替换。
+                    tokens = shlex.split(candidate, comments=False)
+                    if not tokens:
+                        return ''
+                    if len(tokens) > 1 and not tokens[1].startswith('#'):
+                        raise ValueError('invalid_runtime_value')
+                    return tokens[0]
+    return default
+
+
 def request(path, method="GET", payload=None, timeout=30):
-    base = os.environ.get("OPENXIAOAI_BASE_URL", "http://127.0.0.1:9092").rstrip("/")
+    base = runtime_value("OPENXIAOAI_BASE_URL", "http://127.0.0.1:9092").rstrip("/")
     body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode()
+    headers = {"Content-Type": "application/json"}
+    token = runtime_value('OPEN_XIAOAI_TOKEN')
+    if token:
+        headers['Authorization'] = 'Bearer ' + token
+    if path != '/api/health' and not token:
+        raise ValueError('需要私有运行时 OPEN_XIAOAI_TOKEN')
+    parsed = urllib.parse.urlsplit(base)
+    if (parsed.scheme not in {'http', 'https'} or not parsed.hostname
+            or parsed.username or parsed.password or parsed.query or parsed.fragment
+            or parsed.path not in ('', '/')):
+        raise ValueError('invalid_bridge_base_url')
     req = urllib.request.Request(
         base + path,
         data=body,
         method=method,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        try:
-            detail = json.loads(exc.read().decode("utf-8"))
-        except Exception:
-            detail = {"error": exc.reason}
-        raise RuntimeError(f"HTTP {exc.code}: {detail}") from exc
+        # 上游正文和 reason 可能含凭据、账号信息或播放 URL。
+        exc.close()
+        raise RuntimeError(f"HTTP {exc.code}: bridge_http_error") from None
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"请求失败: {exc.reason}") from exc
+        raise RuntimeError('bridge_connection_failed') from None
+
+
+def operation_failed(result):
+    """HTTP 受理成功不等于内层业务成功；prepared/accepted 仍保留原语义。"""
+    if not isinstance(result, dict):
+        return False
+    if result.get('success') is False or result.get('error'):
+        return True
+    if result.get('status') in {'rejected', 'failed', 'cancelled'}:
+        return True
+    if result.get('status') == 'unknown' and any(
+            key in result for key in ('request_id', 'confirmation', 'accepted')):
+        return True
+    return any(operation_failed(result.get(key)) for key in ('operation', 'result', 'data'))
 
 
 def main():
@@ -65,15 +115,52 @@ def main():
     status = sub.add_parser("xiaoai_status", aliases=["status"])
     status.add_argument("--session-key", default="agent:xiaoai-doubao:default")
     sub.add_parser("health")
+    sub.add_parser("music_status", help="只读查询音箱媒体状态与当前音量，不播放或调整音量")
+    sub.add_parser("xiaoai_device_status", help="只读查询音箱设备诊断，不播放、不唤醒、不修改设备")
     interrupt = sub.add_parser("xiaoai_interrupt", aliases=["interrupt"])
     interrupt.add_argument("--request-id", required=True)
     interrupt.add_argument("--session-key", default="agent:xiaoai-doubao:default")
+    end_conversation = sub.add_parser("xiaoai_end_conversation", aliases=["end_conversation"])
+    end_conversation.add_argument("--request-id", required=True)
+    end_conversation.add_argument("--session-key", default="agent:xiaoai-doubao:default")
     voices = sub.add_parser("voices")
     voices.add_argument("--version", choices=["1.0", "2.0", "all"], default="all")
+    definitions = sub.add_parser('tool_list', help='读取当前会话可用的Bridge语义工具和参数')
+    definitions.add_argument('--session-key', default='agent:xiaoai-doubao:default')
+    call = sub.add_parser('tool_call', help='Hermes直接调用Bridge语义工具')
+    call.add_argument('name')
+    call.add_argument('arguments', help='JSON对象')
+    call.add_argument('--request-id', required=True)
+    call.add_argument('--session-key', default='agent:xiaoai-doubao:default')
+    call.add_argument('--user-text', default='')
+
+    for name in ('record_query', 'record_context', 'record_report', 'record_status'):
+        record = sub.add_parser(name, help='只读查询常驻记录，不播放音频')
+        record.add_argument('--day', required=True)
+        if name == 'record_query':
+            record.add_argument('--keyword', default='')
+            record.add_argument('--speaker')
+            record.add_argument('--start')
+            record.add_argument('--end')
+            record.add_argument('--limit', type=int, default=100)
+        elif name == 'record_context':
+            record.add_argument('--segment-id', required=True)
+        elif name == 'record_report':
+            record.add_argument('--version', type=int)
 
     args = parser.parse_args()
     try:
-        if args.action in ("xiaoai_command", "command"):
+        if args.action == 'tool_list':
+            result = request('/api/tools?' + urllib.parse.urlencode({'session_key': args.session_key}))
+        elif args.action == 'tool_call':
+            result = request('/api/tools/' + urllib.parse.quote(args.name, safe=''), 'POST', {
+                'arguments': json.loads(args.arguments), 'request_id': args.request_id,
+                'session_key': args.session_key, 'user_text': args.user_text,
+            }, timeout=130)
+        elif args.action.startswith('record_'):
+            payload = {k: v for k, v in vars(args).items() if k != 'action' and v is not None}
+            result = request('/api/records/' + args.action.removeprefix('record_'), 'POST', payload)
+        elif args.action in ("xiaoai_command", "command"):
             result = request("/api/xiaoai/command", "POST", {
                 "command": args.text,
                 "request_id": args.request_id,
@@ -104,12 +191,18 @@ def main():
             result = request("/api/xiaoai/status", "POST", {"request_id": str(uuid.uuid4()), "session_key": args.session_key})
         elif args.action == "health":
             result = request("/api/health")
+        elif args.action == "music_status":
+            result = request("/api/music/device/status")
+        elif args.action == "xiaoai_device_status":
+            result = request("/api/xiaoai/device-readonly")
         elif args.action in ("xiaoai_interrupt", "interrupt"):
             result = request("/api/xiaoai/interrupt", "POST", {"request_id": args.request_id, "session_key": args.session_key})
+        elif args.action in ("xiaoai_end_conversation", "end_conversation"):
+            result = request("/api/xiaoai/end_conversation", "POST", {"request_id": args.request_id, "session_key": args.session_key})
         else:
             result = request("/api/tts/doubao_voices?version=" + args.version)
         sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
-        if result.get("success") is False:
+        if operation_failed(result):
             return 2
     except Exception as exc:
         sys.stderr.write(f"错误: {exc}\n")

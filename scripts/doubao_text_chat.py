@@ -8,6 +8,7 @@ from pathlib import Path
 import socket
 import sqlite3
 import sys
+import time
 
 from aiohttp import web
 
@@ -78,7 +79,9 @@ async def run(args: argparse.Namespace) -> int:
             await OpenAIManager.start_new_session()
         if args.mock_failure == "unavailable":
             await runner.cleanup()
+        started = time.monotonic()
         reply = await OpenAIManager.send(args.message, wait_response=True)
+        request_elapsed = time.monotonic() - started
         hardware_loaded = any(name in sys.modules for name in (
             "open_xiaoai_server", "core.app", "core.xiaoai",
             "core.services.speaker", "core.services.tts.router",
@@ -92,6 +95,7 @@ async def run(args: argparse.Namespace) -> int:
             "session_key": received[0]["session_key"] if received else None,
             "error": OpenAIManager.last_error,
             "request_count": len(received),
+            "request_elapsed_seconds": request_elapsed,
             "hardware_loaded": hardware_loaded,
         }, ensure_ascii=False), module="DoubaoText")
         return 0 if reply and not hardware_loaded else 1

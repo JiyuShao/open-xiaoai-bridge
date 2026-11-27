@@ -17,6 +17,7 @@ Key design decisions:
 
 import asyncio
 import os
+import time
 from typing import Any
 
 import open_xiaoai_server
@@ -81,6 +82,7 @@ class ExternalConversationController:
         self.active = False
         self.keep_kws_while_listening = False
         self.is_listening = False
+        self.is_playing = False
         self.yielded_playback = False
 
         # Per-session asyncio.Future used to receive VAD events
@@ -219,9 +221,11 @@ class ExternalConversationController:
             return "error"
 
         # 1. Start listening for speech (recording is already active)
+        self._turn_input_timings = {"listen_started": time.monotonic()}
         speech_bytes = await self._wait_for_speech(vad)
         if speech_bytes is None:
             return "timeout"
+        self._turn_input_timings["speech_captured"] = time.monotonic()
 
         logger.debug(
             f"Got speech buffer: {len(speech_bytes)} bytes",
@@ -231,7 +235,11 @@ class ExternalConversationController:
         # 2. ASR: convert speech to text
         from core.services.audio.asr import ASRService
 
-        text = ASRService.asr(speech_bytes, sample_rate=16000)
+        self._turn_input_timings["asr_start"] = time.monotonic()
+        try:
+            text = ASRService.asr(speech_bytes, sample_rate=16000)
+        finally:
+            self._turn_input_timings["asr_end"] = time.monotonic()
         if not text:
             logger.debug("ASR empty, retrying", module=self.LOG_MODULE)
             return "continue"
@@ -250,6 +258,11 @@ class ExternalConversationController:
         # 注意：直接用 _send_and_track 而非 send(wait_response=False)，
         # 后者会立即清掉 Future，导致后续 _wait_response 拿不到回复
         self._current_user_text = text
+        # Streaming TTS starts while Hermes is still generating.  Mute the
+        # microphone before opening that stream so its first sentence cannot
+        # be captured as a new user utterance.
+        if getattr(self.backend, "_chat_streaming_enabled", False):
+            await self._stop_recording()
         response = await self._request_response(full_text)
         if response is None:
             logger.warning(f"No response from {self.BACKEND_NAME}", module=self.LOG_MODULE)
@@ -265,7 +278,11 @@ class ExternalConversationController:
         #    for silence to ensure any residual echo or buffered audio clears.
         #    VAD.resume() resets all state, so speech detection starts clean.
         await self._stop_recording()
-        await self._play_tts(str(response))
+        self.is_playing = True
+        try:
+            await self._play_tts(str(response))
+        finally:
+            self.is_playing = False
         if await self._finish_turn_feedback():
             self.yielded_playback = True
             return "handoff"
@@ -287,7 +304,9 @@ class ExternalConversationController:
 
     async def _run_one_turn_with_xiaoai_asr(self) -> str:
         """Execute a single conversation turn using XiaoAI native ASR."""
+        self._turn_input_timings = {"listen_started": time.monotonic()}
         text = await self._wait_for_xiaoai_asr_text()
+        self._turn_input_timings["speech_captured"] = time.monotonic()
         if text is None:
             logger.debug("XiaoAI native ASR turn timed out", module=self.LOG_MODULE)
             return "timeout"
@@ -309,7 +328,11 @@ class ExternalConversationController:
             return "continue"
 
         await self._stop_recording()
-        await self._play_tts(str(response))
+        self.is_playing = True
+        try:
+            await self._play_tts(str(response))
+        finally:
+            self.is_playing = False
         await self._play_notify()
         await self._start_recording()
         logger.debug("Ready for next XiaoAI native ASR round", module=self.LOG_MODULE)

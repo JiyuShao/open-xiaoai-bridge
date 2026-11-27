@@ -1,0 +1,17 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "XiaoAI Bridge",
+        "description": "连接一个已启用音乐接口的 xiaoai-bridge。凭据保存在 Home Assistant 配置中。",
+        "data": {
+          "bridge_url": "Bridge 地址",
+          "token": "Bridge Token",
+          "entity_id": "实体 ID",
+          "music_assistant_url": "Music Assistant 地址"
+        }
+      }
+    },
+    "error": {"invalid_config": "请输入无凭据的服务地址、有效 Token，并使用固定 LX06 实体 ID。"}
+  }
+}

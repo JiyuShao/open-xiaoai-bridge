@@ -1,5 +1,8 @@
 pub mod decoder;
 pub mod doubao;
+mod playback_timing;
+
+use playback_timing::PlaybackTimeline;
 
 use crate::tts::decoder::{decode_audio_to_pcm, StreamingDecoder};
 use crate::tts::doubao::DoubaoStreamClient;
@@ -222,12 +225,11 @@ fn detect_format_from_path(path: &str) -> String {
 /// Stream TTS: fetch audio from Doubao API, decode to PCM in chunks, and play via WebSocket.
 /// Supports MP3, OGG Vorbis, WAV, FLAC formats.
 #[pyfunction]
-#[pyo3(signature = (text, app_id, access_key, resource_id, speaker, speed=1.0, format="mp3".to_string(), sample_rate=24000, emotion=None, context_texts=None, playback_token=None, explicit_language=None, explicit_dialect=None))]
+#[pyo3(signature = (text, api_key, resource_id, speaker, speed=1.0, format="mp3".to_string(), sample_rate=24000, emotion=None, context_texts=None, playback_token=None, explicit_language=None, explicit_dialect=None))]
 pub fn tts_stream_play(
     py: Python<'_>,
     text: String,
-    app_id: String,
-    access_key: String,
+    api_key: String,
     resource_id: String,
     speaker: String,
     speed: f32,
@@ -243,7 +245,7 @@ pub fn tts_stream_play(
         let playback_token = playback_token.unwrap_or_else(|| begin_playback_session());
         let started_at = Instant::now();
         let is_pcm_passthrough = format == "pcm";
-        let client = DoubaoStreamClient::new(app_id, access_key, resource_id, speaker);
+        let client = DoubaoStreamClient::new(api_key, resource_id, speaker);
 
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
 
@@ -277,6 +279,7 @@ pub fn tts_stream_play(
         // Track how many PCM bytes have been sent to device for throttling.
         let mut pcm_sent_bytes: usize = 0;
         let mut playback_start: Option<Instant> = None;
+        let mut playback_timeline = PlaybackTimeline::default();
 
         // Restart aplay right before we start feeding data, so its buffer
         // is fresh and won't underrun while waiting for the first chunk.
@@ -307,6 +310,7 @@ pub fn tts_stream_play(
                         fetch_handle.abort();
                         break;
                     }
+                    playback_timeline.sent(chunk_len, sample_rate, started_at.elapsed());
                     pcm_sent_bytes += chunk_len;
                     throttle_if_needed(
                         pcm_sent_bytes,
@@ -343,6 +347,7 @@ pub fn tts_stream_play(
                                 fetch_handle.abort();
                                 break;
                             }
+                            playback_timeline.sent(chunk_len, sample_rate, started_at.elapsed());
                             pcm_sent_bytes += chunk_len;
                             throttle_if_needed(
                                 pcm_sent_bytes,
@@ -390,6 +395,7 @@ pub fn tts_stream_play(
                 fetch_handle.abort();
                 break;
             }
+            playback_timeline.sent(chunk_len, sample_rate, started_at.elapsed());
             pcm_sent_bytes += chunk_len;
             throttle_if_needed(
                 pcm_sent_bytes,
@@ -411,11 +417,12 @@ pub fn tts_stream_play(
         };
 
         let total_ms = started_at.elapsed().as_millis();
-        let playback_duration_ms = total_pcm_bytes as u128 * 1000 / (sample_rate as u128 * 2);
-        let remaining_ms = playback_duration_ms.saturating_sub(total_ms);
+        let remaining_ms = playback_timeline.remaining_ms(started_at.elapsed());
 
         crate::pylog!(
-            "[TTS] Stream summary: format={}, first_chunk={} ms, playback_start={} ms, total={} ms, encoded={} bytes, pcm={} bytes, remaining={} ms",
+            "[TTS] Stream summary: token={}, sample_rate={}, format={}, first_chunk={} ms, playback_start={} ms, total={} ms, encoded={} bytes, pcm={} bytes, remaining={} ms",
+            playback_token,
+            sample_rate,
             format,
             first_audio_chunk_ms.unwrap_or(0),
             playback_started_ms.unwrap_or(0),
@@ -443,6 +450,12 @@ pub fn tts_stream_play(
         }
 
         sleep_until_playback_finishes(remaining_ms, playback_token).await;
+        crate::pylog!(
+            "[TTS] Drain complete: token={}, elapsed_ms={}, estimated=true, active={}",
+            playback_token,
+            started_at.elapsed().as_millis(),
+            is_playback_session_active(playback_token),
+        );
 
         Ok(())
     })
@@ -450,12 +463,11 @@ pub fn tts_stream_play(
 
 /// Stream TTS in background, but wait until the remote request is accepted.
 #[pyfunction]
-#[pyo3(signature = (text, app_id, access_key, resource_id, speaker, speed=1.0, format="mp3".to_string(), sample_rate=24000, emotion=None, context_texts=None, playback_token=None, explicit_language=None, explicit_dialect=None))]
+#[pyo3(signature = (text, api_key, resource_id, speaker, speed=1.0, format="mp3".to_string(), sample_rate=24000, emotion=None, context_texts=None, playback_token=None, explicit_language=None, explicit_dialect=None))]
 pub fn tts_stream_play_background(
     py: Python<'_>,
     text: String,
-    app_id: String,
-    access_key: String,
+    api_key: String,
     resource_id: String,
     speaker: String,
     speed: f32,
@@ -472,7 +484,7 @@ pub fn tts_stream_play_background(
         let playback_token = playback_token.unwrap_or_else(|| begin_playback_session());
 
         tokio::spawn(async move {
-            let client = DoubaoStreamClient::new(app_id, access_key, resource_id, speaker);
+            let client = DoubaoStreamClient::new(api_key, resource_id, speaker);
             let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
             let started_at = Instant::now();
             let is_pcm_passthrough = format == "pcm";
@@ -507,6 +519,7 @@ pub fn tts_stream_play_background(
             let mut total_pcm_bytes: usize = 0;
             let mut pcm_sent_bytes: usize = 0;
             let mut playback_start: Option<Instant> = None;
+            let mut playback_timeline = PlaybackTimeline::default();
 
             ensure_player_started().await;
 
@@ -535,6 +548,7 @@ pub fn tts_stream_play_background(
                             fetch_handle.abort();
                             break;
                         }
+                        playback_timeline.sent(chunk_len, sample_rate, started_at.elapsed());
                         pcm_sent_bytes += chunk_len;
                         throttle_if_needed(
                             pcm_sent_bytes,
@@ -571,6 +585,11 @@ pub fn tts_stream_play_background(
                                     fetch_handle.abort();
                                     break;
                                 }
+                                playback_timeline.sent(
+                                    chunk_len,
+                                    sample_rate,
+                                    started_at.elapsed(),
+                                );
                                 pcm_sent_bytes += chunk_len;
                                 throttle_if_needed(
                                     pcm_sent_bytes,
@@ -618,6 +637,7 @@ pub fn tts_stream_play_background(
                     fetch_handle.abort();
                     break;
                 }
+                playback_timeline.sent(chunk_len, sample_rate, started_at.elapsed());
                 pcm_sent_bytes += chunk_len;
                 throttle_if_needed(
                     pcm_sent_bytes,
@@ -639,11 +659,12 @@ pub fn tts_stream_play_background(
             };
 
             let total_ms = started_at.elapsed().as_millis();
-            let playback_duration_ms = total_pcm_bytes as u128 * 1000 / (sample_rate as u128 * 2);
-            let remaining_ms = playback_duration_ms.saturating_sub(total_ms);
+            let remaining_ms = playback_timeline.remaining_ms(started_at.elapsed());
 
             crate::pylog!(
-                "[TTS] Stream summary: format={}, first_chunk={} ms, playback_start={} ms, total={} ms, encoded={} bytes, pcm={} bytes, remaining={} ms",
+                "[TTS] Stream summary: token={}, sample_rate={}, format={}, first_chunk={} ms, playback_start={} ms, total={} ms, encoded={} bytes, pcm={} bytes, remaining={} ms",
+                playback_token,
+                sample_rate,
                 format,
                 first_audio_chunk_ms.unwrap_or(0),
                 playback_started_ms.unwrap_or(0),
@@ -666,6 +687,12 @@ pub fn tts_stream_play_background(
             }
 
             sleep_until_playback_finishes(remaining_ms, playback_token).await;
+            crate::pylog!(
+                "[TTS] Drain complete: token={}, elapsed_ms={}, estimated=true, active={}",
+                playback_token,
+                started_at.elapsed().as_millis(),
+                is_playback_session_active(playback_token),
+            );
         });
 
         match ready_rx.await {
@@ -680,12 +707,11 @@ pub fn tts_stream_play_background(
 
 /// Non-streaming TTS: fetch all audio, decode to PCM, then play.
 #[pyfunction]
-#[pyo3(signature = (text, app_id, access_key, resource_id, speaker, speed=1.0, format="mp3".to_string(), sample_rate=24000, emotion=None, context_texts=None, playback_token=None, explicit_language=None, explicit_dialect=None))]
+#[pyo3(signature = (text, api_key, resource_id, speaker, speed=1.0, format="mp3".to_string(), sample_rate=24000, emotion=None, context_texts=None, playback_token=None, explicit_language=None, explicit_dialect=None))]
 pub fn tts_play(
     py: Python<'_>,
     text: String,
-    app_id: String,
-    access_key: String,
+    api_key: String,
     resource_id: String,
     speaker: String,
     speed: f32,
@@ -700,7 +726,7 @@ pub fn tts_play(
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
         let playback_token = playback_token.unwrap_or_else(begin_playback_session);
         let started_at = Instant::now();
-        let client = DoubaoStreamClient::new(app_id, access_key, resource_id, speaker);
+        let client = DoubaoStreamClient::new(api_key, resource_id, speaker);
 
         let encoded_audio = client
             .fetch_audio(
@@ -746,12 +772,11 @@ pub fn tts_play(
 
 /// Fetch TTS in background, but wait until the remote request succeeds.
 #[pyfunction]
-#[pyo3(signature = (text, app_id, access_key, resource_id, speaker, speed=1.0, format="mp3".to_string(), sample_rate=24000, emotion=None, context_texts=None, playback_token=None, explicit_language=None, explicit_dialect=None))]
+#[pyo3(signature = (text, api_key, resource_id, speaker, speed=1.0, format="mp3".to_string(), sample_rate=24000, emotion=None, context_texts=None, playback_token=None, explicit_language=None, explicit_dialect=None))]
 pub fn tts_play_background(
     py: Python<'_>,
     text: String,
-    app_id: String,
-    access_key: String,
+    api_key: String,
     resource_id: String,
     speaker: String,
     speed: f32,
@@ -769,7 +794,7 @@ pub fn tts_play_background(
 
         tokio::spawn(async move {
             let started_at = Instant::now();
-            let client = DoubaoStreamClient::new(app_id, access_key, resource_id, speaker);
+            let client = DoubaoStreamClient::new(api_key, resource_id, speaker);
 
             let encoded_audio = match client
                 .fetch_audio(
@@ -876,12 +901,11 @@ pub fn play_audio_file(
 
 /// Stream TTS without playback and return timing/statistics as JSON.
 #[pyfunction]
-#[pyo3(signature = (text, app_id, access_key, resource_id, speaker, speed=1.0, format="mp3".to_string(), sample_rate=24000, emotion=None, context_texts=None, explicit_language=None, explicit_dialect=None))]
+#[pyo3(signature = (text, api_key, resource_id, speaker, speed=1.0, format="mp3".to_string(), sample_rate=24000, emotion=None, context_texts=None, explicit_language=None, explicit_dialect=None))]
 pub fn tts_stream_collect(
     py: Python<'_>,
     text: String,
-    app_id: String,
-    access_key: String,
+    api_key: String,
     resource_id: String,
     speaker: String,
     speed: f32,
@@ -894,7 +918,7 @@ pub fn tts_stream_collect(
 ) -> PyResult<Bound<'_, PyAny>> {
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
         let started_at = Instant::now();
-        let client = DoubaoStreamClient::new(app_id, access_key, resource_id, speaker);
+        let client = DoubaoStreamClient::new(api_key, resource_id, speaker);
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
         let is_pcm_passthrough = format == "pcm";
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import codecs
 import json
+import time
 from typing import Any
 
 try:  # Parser-only and silent tests do not need the optional HTTP runtime.
@@ -41,7 +42,15 @@ class StreamError:
     detail: str | None = None
 
 
-StreamEvent = TextDelta | ToolProgress | TurnFinished | StreamError
+@dataclass(frozen=True)
+class TransportTiming:
+    """仅用于诊断的传输时间，不进入文本或语音。"""
+
+    stage: str
+    at: float
+
+
+StreamEvent = TextDelta | ToolProgress | TurnFinished | StreamError | TransportTiming
 
 
 class HermesStreamFallback(RuntimeError):
@@ -262,7 +271,11 @@ class HermesStreamTransport:
                 raise HermesStreamFallback(body, status=response.status)
             self._streaming_supported = True
             parser = HermesSSEParser()
+            first_byte_seen = False
             async for chunk in response.content.iter_chunked(16 * 1024):
+                if chunk and not first_byte_seen:
+                    first_byte_seen = True
+                    yield TransportTiming("first_byte", time.monotonic())
                 for event in parser.feed(chunk):
                     yield event
                     if isinstance(event, TurnFinished):

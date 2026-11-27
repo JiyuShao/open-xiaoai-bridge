@@ -173,14 +173,11 @@ except Exception as e:
         sys.exit(0)
 
 doubao = APP_CONFIG.get('tts', {}).get('doubao', {})
-app_id = doubao.get('app_id', '')
-access_key = doubao.get('access_key', '')
+api_key = doubao.get('api_key', '')
 
 errors = []
-if not app_id or app_id in ('xxxxx', ''):
-    errors.append('豆包 TTS app_id 未配置')
-if not access_key or access_key in ('xxxxxx', ''):
-    errors.append('豆包 TTS access_key 未配置')
+if not api_key:
+    errors.append('豆包 TTS DOUBAO_TTS_API_KEY 未配置')
 
 if errors:
     for e in errors:

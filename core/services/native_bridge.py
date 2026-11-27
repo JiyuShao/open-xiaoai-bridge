@@ -137,6 +137,13 @@ class NativeBridgeService:
     async def get(self, request_id: str) -> OperationRecord | None:
         return await self.records.get(request_id)
 
+    async def readonly_diagnostics(self) -> dict[str, Any]:
+        """读取固定设备诊断；不创建操作记录，也不调用可变设备接口。"""
+        speaker = self.speaker_provider()
+        if speaker is None or not hasattr(speaker, "get_readonly_diagnostics"):
+            raise RuntimeError("device_diagnostics_unavailable")
+        return await speaker.get_readonly_diagnostics()
+
     async def delete(self, request_id: str) -> bool:
         return await self.records.delete(request_id)
 

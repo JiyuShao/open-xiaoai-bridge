@@ -97,7 +97,7 @@ async def _run(args, cleanup):
                     'response_timeout':2,'tts_provider':'doubao','tts_speaker':'zh_female_vv_uranus_bigtts',
                     'tools_enabled':fake_home is not None,
                     'exit_keywords':[]},
-                  'tts':{'doubao':{'app_id':'test-only','access_key':'test-only'}}}
+                  'tts':{'doubao':{'api_key':'test-only'}}}
         if fake_home:
             config['home_assistant']={'enabled':True,'base_url':f'http://127.0.0.1:{port}',
                 'token':'mock-home-only','entities':fake_home.ENTITIES,'workflows_path':str(args.output/'workflows.db')}

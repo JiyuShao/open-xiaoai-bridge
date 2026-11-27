@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sqlite3
 import threading
+import time
 import uuid
 
 
@@ -17,15 +18,15 @@ class ChatSession:
 
 
 class ChatSessions:
-    """客户端是聊天历史的唯一来源，远端标识用于隔离新会话。"""
+    """保存本地聊天副本及远端会话标识；Hermes 原生模式由服务端持有工具轨迹。"""
 
     def __init__(self, path: str):
         self.path = Path(path).expanduser()
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self, timeout: float = 5.0) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path.touch(mode=0o600, exist_ok=True)
-        connection = sqlite3.connect(self.path)
+        connection = sqlite3.connect(self.path, timeout=timeout)
         try:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS sessions "
@@ -66,15 +67,15 @@ class ChatSessions:
         finally:
             connection.close()
 
-    async def save(self, session: ChatSession, messages: list[dict[str, str]]) -> None:
+    async def save(self, session: ChatSession, messages: list[dict[str, str]], *, remote_key: str | None = None) -> None:
         """原子保存；旧请求不得覆盖已重建或被其他请求更新的会话。"""
         cancelled = threading.Event()
         commit_lock = threading.Lock()
         worker = asyncio.create_task(
-            asyncio.to_thread(self._save, session, messages, cancelled, commit_lock)
+            asyncio.to_thread(self._save, session, messages, cancelled, commit_lock, remote_key)
         )
         try:
-            await worker
+            await asyncio.shield(worker)
         except asyncio.CancelledError:
             # asyncio 无法停止已经等待 SQLite 文件锁的线程。先标记取消，
             # 让它在拿到锁后回滚，不在调用方超时后提交本轮。与线程中的
@@ -102,17 +103,31 @@ class ChatSessions:
         messages: list[dict[str, str]],
         cancelled: threading.Event | None = None,
         commit_lock=None,
+        remote_key: str | None = None,
     ) -> None:
-        connection = self._connect()
+        # 短等待后检查取消，避免调用方超时还需等待 SQLite 的完整锁超时。
+        deadline = time.monotonic() + 5.0
+        while True:
+            if cancelled and cancelled.is_set():
+                return
+            connection = None
+            try:
+                connection = self._connect(timeout=0.1)
+                connection.execute("BEGIN IMMEDIATE")
+                break
+            except sqlite3.OperationalError as exc:
+                if connection is not None:
+                    connection.close()
+                if getattr(exc, 'sqlite_errorcode', None) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or time.monotonic() >= deadline:
+                    raise
         try:
-            connection.execute("BEGIN IMMEDIATE")
             if cancelled and cancelled.is_set():
                 connection.rollback()
                 return
             changed = connection.execute(
-                "UPDATE sessions SET messages = ? "
+                "UPDATE sessions SET messages = ?, remote_key = ? "
                 "WHERE key = ? AND remote_key = ? AND messages = ?",
-                (json.dumps(messages, ensure_ascii=False), session.key,
+                (json.dumps(messages, ensure_ascii=False), remote_key or session.remote_key, session.key,
                  session.remote_key, json.dumps(session.messages, ensure_ascii=False)),
             ).rowcount
             if not changed:

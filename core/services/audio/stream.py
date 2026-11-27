@@ -6,19 +6,27 @@ from typing import Any, Callable, ClassVar, Optional
 class __GlobalStream:
     def __init__(self):
         self.readers = {}
+        self._readers_lock = threading.RLock()
         self.on_output_data = None
 
     def register_reader(self, reader):
-        if reader.id not in self.readers:
-            self.readers[reader.id] = reader
+        with self._readers_lock:
+            self.readers.setdefault(reader.id, reader)
 
     def unregister_reader(self, reader) -> None:
-        if reader.id in self.readers:
-            del self.readers[reader.id]
+        with self._readers_lock:
+            self.readers.pop(reader.id, None)
 
     def input(self, data: bytes) -> None:
-        for key in self.readers:
-            self.readers[key].input(data)
+        with self._readers_lock:
+            readers = tuple(self.readers.values())
+        for reader in readers:
+            try:
+                reader.input(data)
+            except Exception as exc:
+                # 一个可选消费者故障不能阻断 KWS 和对话音频。
+                from core.utils.logger import logger
+                logger.error(f'音频消费者失败: {type(exc).__name__}', module='AudioStream')
 
     def output(self, frames: bytes) -> None:
         if self.on_output_data:

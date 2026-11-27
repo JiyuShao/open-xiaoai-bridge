@@ -112,6 +112,7 @@ class MainApp:
         self._home_task = None
         self._ambient = None
         self._ambient_task = None
+        self._music = None
 
         # Device state
         self.device_state = DeviceState.IDLE
@@ -213,6 +214,26 @@ class MainApp:
                 "xiaoai.operation_db", "app/xiaoai/operations.sqlite3"))
             self._native_bridge = NativeBridgeService(OperationRecords(path), get_speaker)
         return self._native_bridge
+
+    @property
+    def music_service(self):
+        """Return the opt-in music adapter without creating it when disabled."""
+        if self._music is None:
+            from core.services.music import MusicService
+            service = MusicService(
+                self.native_bridge,
+                get_speaker,
+            )
+            if not service.enabled:
+                return None
+            # Do not instantiate or validate HA configuration while music is
+            # disabled.  Enabling MUSIC_ENABLE is the explicit opt-in point.
+            home = self.home_assistant
+            service.search_provider = getattr(home, "music_search", None)
+            service.queue_provider = getattr(home, "music_queue", None)
+            service.library_provider = getattr(home, "music_library", None)
+            self._music = service
+        return self._music
 
     @property
     def protocol(self):

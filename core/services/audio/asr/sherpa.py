@@ -10,6 +10,7 @@ Supported backends (set via APP_CONFIG["asr"]["model"]):
 """
 
 import os
+import threading
 
 import numpy as np
 import sherpa_onnx
@@ -48,6 +49,7 @@ class _SherpaASR:
 
     def __init__(self):
         self._recognizer = None
+        self._lock = threading.RLock()
 
     def _get_backend(self) -> str:
         cfg = ConfigManager.instance()
@@ -111,6 +113,10 @@ class _SherpaASR:
         )
 
     def _ensure_loaded(self):
+        with self._lock:
+            return self._load()
+
+    def _load(self):
         """Lazily initialize the OfflineRecognizer on first use."""
         if self._recognizer is not None:
             return
@@ -159,6 +165,16 @@ class _SherpaASR:
         )
 
     def asr(self, pcm_bytes: bytes, sample_rate: int = 16000) -> str:
+        # 常驻记录和交互共用识别器，不能并发 decode 或重复加载模型。
+        with self._lock:
+            return self._recognize(pcm_bytes, sample_rate)['text']
+
+    def asr_result(self, pcm_bytes: bytes, sample_rate: int = 16000) -> dict:
+        """常驻记录保留原始识别与词典修正后的文字。"""
+        with self._lock:
+            return self._recognize(pcm_bytes, sample_rate)
+
+    def _recognize(self, pcm_bytes: bytes, sample_rate: int = 16000) -> dict:
         """Recognize speech from raw PCM int16 audio bytes.
 
         Args:
@@ -179,6 +195,8 @@ class _SherpaASR:
 
         text = stream.result.text.strip()
 
+        raw_text = text
+
         # Apply custom text replacements from config
         if text:
             cfg = ConfigManager.instance()
@@ -188,7 +206,7 @@ class _SherpaASR:
             logger.debug(f"[ASR] Recognized: {text}", module="ASR")
         else:
             logger.debug("[ASR] No speech recognized", module="ASR")
-        return text
+        return {'text': text, 'raw_text': raw_text, 'uncertain': True}
 
 
 SherpaASR = _SherpaASR()

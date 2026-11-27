@@ -54,6 +54,11 @@ class TTSRouter:
     ) -> bool:
         """Synthesize and play text, falling back to XiaoAI native TTS."""
         provider = cls.resolve_provider(configured_provider, tts_speaker)
+        effective_speed = (
+            voice_directive.speed
+            if voice_directive is not None and voice_directive.speed is not None
+            else tts_speed
+        )
         try:
             if output_mode not in ("play", "record"):
                 raise ValueError(f"Unknown TTS output mode: {output_mode}")
@@ -62,7 +67,7 @@ class TTSRouter:
                     text,
                     provider=provider,
                     tts_speaker=tts_speaker,
-                    tts_speed=tts_speed,
+                    tts_speed=effective_speed,
                     voice_directive=voice_directive,
                     request_sink=request_sink,
                 )
@@ -79,7 +84,7 @@ class TTSRouter:
                 await cls._play_doubao(
                     text,
                     tts_speaker=tts_speaker,
-                    tts_speed=tts_speed,
+                    tts_speed=effective_speed,
                     playback_token=playback_token,
                     voice_directive=voice_directive,
                 )
@@ -154,9 +159,8 @@ class TTSRouter:
         voice_directive: VoiceDirective | None,
     ) -> None:
         tts_config = ConfigManager.instance().get_app_config("tts.doubao", {})
-        app_id = tts_config.get("app_id")
-        access_key = tts_config.get("access_key")
-        if not app_id or not access_key:
+        api_key = tts_config.get("api_key")
+        if not api_key:
             raise ValueError("Doubao TTS credentials are not configured")
 
         speaker_id = (
@@ -165,8 +169,7 @@ class TTSRouter:
             else tts_config.get("default_speaker", "zh_female_vv_uranus_bigtts")
         )
         tts = DoubaoTTS(
-            app_id=app_id,
-            access_key=access_key,
+            api_key=api_key,
             speaker=speaker_id,
         )
         resolved_format = tts.resolve_audio_format(text)
@@ -182,11 +185,10 @@ class TTSRouter:
                 voice_directive.context_texts() if voice_directive else None
             ),
         }
-        if tts_config.get("stream", False):
+        if tts_config.get("stream", False) and hasattr(open_xiaoai_server, "tts_stream_play"):
             await open_xiaoai_server.tts_stream_play(
                 text,
-                app_id=app_id,
-                access_key=access_key,
+                api_key=api_key,
                 resource_id=tts.resource_id,
                 speaker=speaker_id,
                 speed=tts_speed,
@@ -198,8 +200,7 @@ class TTSRouter:
         else:
             await open_xiaoai_server.tts_play(
                 text,
-                app_id=app_id,
-                access_key=access_key,
+                api_key=api_key,
                 resource_id=tts.resource_id,
                 speaker=speaker_id,
                 speed=tts_speed,

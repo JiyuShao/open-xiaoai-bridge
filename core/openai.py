@@ -21,6 +21,7 @@ from core.services.hermes_stream import (
     StreamError,
     TextDelta,
     ToolProgress,
+    TransportTiming,
     TurnFinished,
     HermesStreamTransport,
 )
@@ -340,6 +341,7 @@ class OpenAIManager:
         *,
         on_sentence=None,
         on_tool_progress=None,
+        on_timings=None,
     ) -> tuple[str | None, VoiceDirective | None]:
         """Run one Hermes streaming turn and optionally emit complete sentences.
 
@@ -348,6 +350,8 @@ class OpenAIManager:
         metadata is already available; one-argument callbacks remain
         compatible with silent tests and existing callers.  Tool progress is
         delivered only to ``on_tool_progress`` and is never spoken here.
+        ``on_timings`` is a synchronous diagnostic observer, called once for
+        this turn (including fallback and cancellation), without reply text.
         """
         cls.last_error = None
         if not cls._initialized:
@@ -358,6 +362,9 @@ class OpenAIManager:
         run_id = str(uuid.uuid4())
         cls._stream_generation += 1
         cls._stream_active[run_id] = True
+        started_at = time.monotonic()
+        turn_timings = {}
+        outcome = "completed"
         task = asyncio.current_task()
         if task is not None:
             cls._stream_tasks[run_id] = task
@@ -367,28 +374,55 @@ class OpenAIManager:
                 tools,
                 on_sentence=on_sentence,
                 on_tool_progress=on_tool_progress,
+                on_timings=turn_timings.update,
+                timing_origin=started_at,
                 generation=run_id,
             )
+            if result[0] is None:
+                outcome = "failed"
             return result
         except asyncio.CancelledError:
+            outcome = "cancelled"
             cls.last_error = "cancelled"
             raise
         except HermesStreamFallback:
+            outcome = "fallback"
+            fallback_at = time.monotonic()
             # The capability probe is handled inside the request method; this
             # guard protects injected transports that raise after probing.
             cls.last_error = "stream_fallback"
             cls._last_stream_timings = {"streaming": 0.0, "fallback": 1.0}
-            response, directive = await cls._request_chat_completion(text, tools)
-            if response and on_sentence:
-                aggregator = SentenceAggregator()
-                for sentence in aggregator.feed(response) + aggregator.finish():
-                    await cls._call_sentence_callback(on_sentence, sentence, directive)
-            return response, directive
+            try:
+                response, directive = await cls._request_chat_completion(text, tools)
+                if response is None:
+                    outcome = "failed"
+                if response and on_sentence:
+                    aggregator = SentenceAggregator()
+                    for sentence in aggregator.feed(response) + aggregator.finish():
+                        await cls._call_sentence_callback(on_sentence, sentence, directive)
+                return response, directive
+            except asyncio.CancelledError:
+                outcome = "cancelled"
+                raise
+            except Exception:
+                outcome = "failed"
+                raise
+            finally:
+                turn_timings["fallback_duration"] = time.monotonic() - fallback_at
         except Exception as exc:
+            outcome = "failed"
             cls.last_error = type(exc).__name__
             logger.error(f"[OpenAI] Streaming chat failed: {cls.last_error}")
             return None, None
         finally:
+            if on_timings is not None:
+                # 每个请求单独回传，避免并发轮次读取共享的最后一次诊断结果。
+                snapshot = {**turn_timings, "finish": time.monotonic() - started_at,
+                            "outcome": outcome}
+                try:
+                    on_timings(snapshot)
+                except Exception:
+                    logger.warning("Timing observer failed", module="OpenAI")
             cls._stream_active.pop(run_id, None)
             cls._stream_tasks.pop(run_id, None)
 
@@ -504,6 +538,8 @@ class OpenAIManager:
         *,
         on_sentence=None,
         on_tool_progress=None,
+        on_timings=None,
+        timing_origin: float | None = None,
         generation: int | None = None,
     ) -> tuple[str | None, VoiceDirective | None]:
         """Request one SSE turn and preserve the existing history contract."""
@@ -559,8 +595,11 @@ class OpenAIManager:
                 async for event in transport.stream(payload, headers):
                     if generation is not None and not cls._stream_active.get(generation, True):
                         raise asyncio.CancelledError()
-                    if "first_byte" not in timings:
-                        timings["first_byte"] = time.monotonic()
+                    if isinstance(event, TransportTiming):
+                        if event.stage == "first_byte":
+                            timings.setdefault("first_byte", event.at)
+                        continue
+                    timings.setdefault("first_event", time.monotonic())
                     if isinstance(event, TextDelta):
                         chunks.append(event.text)
                         if event.voice is not None:
@@ -677,10 +716,13 @@ class OpenAIManager:
             return response_text, selected_directive
         finally:
             timings.setdefault("finish", time.monotonic())
+            origin = started if timing_origin is None else timing_origin
             cls._last_stream_timings = {
-                key: max(0.0, value - started) for key, value in timings.items()
+                key: max(0.0, value - origin) for key, value in timings.items()
             }
             cls._last_stream_timings["streaming"] = 1.0
+            if on_timings is not None:
+                on_timings(dict(cls._last_stream_timings))
 
     @classmethod
     async def _request_chat_completion(

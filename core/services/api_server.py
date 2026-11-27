@@ -5,20 +5,23 @@ Provides endpoints to play text/audio remotely
 
 import asyncio
 import json
+import hmac
 import os
 import tempfile
+import re
 from collections.abc import Coroutine
 from typing import Any
 
 import open_xiaoai_server
 from aiohttp import BodyPartReader, web
-from core.ref import get_app, get_speaker, get_xiaoai
+from core.ref import get_app, get_kws, get_speaker, get_xiaoai
 from core.services.tts.doubao import DoubaoTTS
 from core.services.tts.voice import VoiceDirective
 from core.services.native_bridge import NativeBridgeService, OperationOutcome
 from core.services.operation_records import OperationRecords
 from core.utils.config import ConfigManager
 from core.utils.logger import logger
+from core.wakeup_session import EventManager
 
 
 class APIServer:
@@ -28,7 +31,14 @@ class APIServer:
         self.host = host
         self.port = port
         self.config = ConfigManager.instance()
-        self.app = web.Application()
+        @web.middleware
+        async def authenticate(request, handler):
+            token = os.environ.get('OPEN_XIAOAI_TOKEN', '')
+            if request.path != '/api/health' and token:
+                if not hmac.compare_digest(request.headers.get('Authorization', ''), 'Bearer ' + token):
+                    return web.json_response({'error': 'unauthorized'}, status=401)
+            return await handler(request)
+        self.app = web.Application(middlewares=[authenticate])
         self.runner = None
         self.site = None
         self._announcement_tokens: set[int] = set()
@@ -40,6 +50,7 @@ class APIServer:
         self.native_bridge = app.native_bridge if app is not None else NativeBridgeService(
             OperationRecords(operation_db), lambda: get_speaker(), evidence=operation_evidence
         )
+        self.music = getattr(app, "music_service", None) if app is not None else None
         self._setup_routes()
 
     def _setup_routes(self):
@@ -48,15 +59,24 @@ class APIServer:
         self.app.router.add_post("/api/play/url", self.handle_play_url)
         self.app.router.add_post("/api/play/file", self.handle_play_file)
         self.app.router.add_get("/api/status", self.handle_get_status)
+        self.app.router.add_get("/api/xiaoai/device-readonly", self.handle_device_readonly)
         self.app.router.add_post("/api/wakeup", self.handle_wakeup)
         self.app.router.add_post("/api/interrupt", self.handle_stop)
         self.app.router.add_get("/api/health", self.handle_health)
+        self.app.router.add_post('/api/records/{operation:query|context|report|status}', self.handle_records)
+        self.app.router.add_get('/api/tools', self.handle_tool_definitions)
+        self.app.router.add_post('/api/tools/{name}', self.handle_tool_call)
+        self.app.router.add_get('/api/music/status', self.handle_music_status)
+        self.app.router.add_post('/api/music/search', self.handle_music_search)
+        self.app.router.add_post('/api/music/{operation:play|pause|resume|stop|previous|next|volume|volume_relative|shuffle|repeat}', self.handle_music)
+        self.app.router.add_get('/api/music/device/status', self.handle_music_device_status)
+        self.app.router.add_post('/api/music/device/{operation:play|pause|resume|stop|volume}', self.handle_music_device)
         # TTS endpoints
         self.app.router.add_post("/api/tts/doubao", self.handle_tts_doubao)
         self.app.router.add_get("/api/tts/doubao_voices", self.handle_tts_voices)
         self.app.router.add_post("/api/xiaoai/command", self.handle_xiaoai_command)
         self.app.router.add_post(
-            "/api/xiaoai/{operation:announce|status|interrupt|wakeup}", self.handle_xiaoai_control
+            "/api/xiaoai/{operation:announce|status|interrupt|end_conversation|wakeup}", self.handle_xiaoai_control
         )
         self.app.router.add_get("/api/xiaoai/operations", self.handle_xiaoai_operations)
         self.app.router.add_get(
@@ -83,8 +103,41 @@ class APIServer:
         task.add_done_callback(_log_task_result)
         return task
 
+    def _pause_kws_for_playback(self):
+        """Pause custom wake-word detection while Bridge audio is playing.
+
+        Direct TTS requests use the same speaker as conversational playback,
+        so leaving KWS enabled would let the speaker's own audio retrigger a
+        custom wake word. Preserve an already-paused state for an active
+        conversation and restore it only when this playback acquired the
+        pause.
+        """
+        kws = get_kws()
+        if kws is None or not hasattr(kws, "pause"):
+            return None
+        was_paused = bool(getattr(kws, "paused", False))
+        kws.pause()
+        return kws, was_paused
+
+    @staticmethod
+    def _resume_kws_after_playback(guard) -> None:
+        if guard is None:
+            return
+        kws, was_paused = guard
+        if not was_paused and hasattr(kws, "resume"):
+            kws.resume()
+
+    async def _play_with_kws_guard(self, play_coro_factory) -> None:
+        guard = self._pause_kws_for_playback()
+        try:
+            await play_coro_factory()
+        finally:
+            self._resume_kws_after_playback(guard)
+
     async def start(self):
         """Start the HTTP server"""
+        if self.host not in ('127.0.0.1', 'localhost', '::1') and not os.environ.get('OPEN_XIAOAI_TOKEN', '').strip():
+            raise ValueError('对外监听HTTP接口需要OPEN_XIAOAI_TOKEN')
         self.runner = web.AppRunner(self.app)
         await self.runner.setup()
         self.site = web.TCPSite(self.runner, self.host, self.port)
@@ -99,6 +152,149 @@ class APIServer:
             logger.info("[APIServer] HTTP server stopped")
 
     # ============ Handlers ============
+
+    def _tool_context(self, session_key, user_text=''):
+        from core.services.conversation_tools import ConversationTools
+        if not isinstance(session_key, str) or not re.fullmatch(r'agent:xiaoai-doubao:[a-zA-Z0-9:_-]{1,160}', session_key):
+            raise ValueError('invalid_session_key')
+        if not isinstance(user_text, str) or len(user_text) > 4000:
+            raise ValueError('invalid_user_text')
+        app = get_app()
+        active = getattr(app, 'conversation_tools', {}).get(session_key)
+        if active is not None:
+            return active, True
+        return ConversationTools(self.native_bridge, session_key,
+            home=getattr(app, 'home_assistant', None), records=getattr(app, 'record_tools', None),
+            music=getattr(app, 'music_service', None),
+            defer_music=False,
+            user_text=user_text), False
+
+    async def handle_tool_definitions(self, request):
+        if not os.environ.get('OPEN_XIAOAI_TOKEN', '').strip():
+            return web.json_response({'error': 'tool_token_required'}, status=503)
+        try:
+            tools, _ = self._tool_context(request.query.get('session_key', 'agent:xiaoai-doubao:default'))
+            return web.json_response({'success': True, 'tools': tools.definitions})
+        except (ValueError, TypeError):
+            return web.json_response({'error': 'invalid_tool_request'}, status=400)
+
+    async def handle_tool_call(self, request):
+        """Hermes 原生工具经 HTTP 调用现有语义服务；不运行第二个 Agent。"""
+        if not os.environ.get('OPEN_XIAOAI_TOKEN', '').strip():
+            return web.json_response({'error': 'tool_token_required'}, status=503)
+        try:
+            data = await request.json()
+            if not isinstance(data, dict) or set(data) - {'arguments', 'session_key', 'request_id', 'user_text'}:
+                raise ValueError('invalid_tool_request')
+            arguments, request_id = data.get('arguments', {}), data.get('request_id')
+            if not isinstance(arguments, dict) or not isinstance(request_id, str) or not 1 <= len(request_id) <= 128:
+                raise ValueError('invalid_tool_arguments')
+            tools, active = self._tool_context(data.get('session_key', 'agent:xiaoai-doubao:default'), data.get('user_text', ''))
+            name = request.match_info['name']
+            allowed = {item['function']['name'] for item in tools.definitions}
+            if name not in allowed:
+                raise ValueError('tool_not_available')
+            if not active and name == 'xiaoai_command' and arguments.get('playback') == 'continuous':
+                raise ValueError('continuous_playback_requires_voice_turn')
+            result = await tools.invoke(request_id, name, json.dumps(arguments, ensure_ascii=False))
+            return web.json_response({'success': True, 'result': result})
+        except (ValueError, TypeError, KeyError):
+            return web.json_response({'error': 'invalid_tool_or_permission'}, status=400)
+        except Exception as exc:
+            logger.error(f'工具接口失败: {type(exc).__name__}', module='APIServer')
+            return web.json_response({'error': 'tool_unavailable'}, status=503)
+
+    async def handle_music_status(self, request):
+        if self.music is None:
+            return web.json_response({'error': 'music_disabled'}, status=503)
+        try:
+            return web.json_response({'success': True, 'data': await self.music.status_snapshot()})
+        except ValueError as exc:
+            return web.json_response({'error': str(exc)}, status=503)
+        except Exception:
+            return web.json_response({'error': 'music_status_unavailable'}, status=503)
+
+    async def handle_music_device_status(self, request):
+        if self.music is None:
+            return web.json_response({'error': 'music_disabled'}, status=503)
+        return web.json_response({'success': True, 'data': await self.music.device_status()})
+
+    async def handle_music_device(self, request):
+        if self.music is None:
+            return web.json_response({'error': 'music_disabled'}, status=503)
+        try:
+            data = await request.json()
+            if not isinstance(data, dict) or not isinstance(data.get('request_id'), str):
+                raise ValueError('music_request_id_required')
+            result = await self.music.device_action(request.match_info['operation'], data,
+                        request_id=data['request_id'], session_key='ha:music:device')
+            return web.json_response({'success': result.status in {'accepted', 'completed'}, 'operation': result.as_dict()})
+        except (ValueError, TypeError):
+            return web.json_response({'error': 'music_device_request_invalid'}, status=400)
+        except Exception:
+            return web.json_response({'error': 'music_device_unavailable'}, status=503)
+
+    async def handle_music_search(self, request):
+        if self.music is None:
+            return web.json_response({'error': 'music_disabled'}, status=503)
+        try:
+            data = await request.json()
+            if not isinstance(data, dict) or set(data) - {'query'}:
+                raise ValueError('music_search_request_invalid')
+            result = await self.music.search(data.get('query'))
+            return web.json_response({'success': True, 'results': result})
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            return web.json_response({'error': str(exc)}, status=400)
+        except Exception:
+            return web.json_response({'error': 'music_search_unavailable'}, status=503)
+
+    async def handle_music(self, request):
+        if self.music is None:
+            return web.json_response({'error': 'music_disabled'}, status=503)
+        try:
+            data = await request.json()
+            operation = request.match_info['operation']
+            request_id = data.get('request_id')
+            session_key = data.get('session_key', 'agent:xiaoai-doubao:default')
+            if not isinstance(request_id, str) or not isinstance(session_key, str):
+                raise ValueError('music_request_id_required')
+            if operation == 'play':
+                result = await self.music.play(session_key=session_key, request_id=request_id, **{
+                    key: data[key] for key in ('url', 'track_id', 'media_content_type', 'enqueue', 'title', 'artist', 'album') if key in data
+                })
+            elif operation == 'volume':
+                result = await self.music.volume(data.get('volume_level'), session_key=session_key, request_id=request_id)
+            elif operation == 'volume_relative':
+                result = await self.music.volume_relative(data.get('delta', 0.05), session_key=session_key, request_id=request_id)
+            elif operation == 'shuffle':
+                result = await self.music.shuffle(data.get('shuffle_enabled'), session_key=session_key, request_id=request_id)
+            elif operation == 'repeat':
+                result = await self.music.repeat(data.get('repeat_mode'), session_key=session_key, request_id=request_id)
+            else:
+                result = await getattr(self.music, operation)(session_key=session_key, request_id=request_id)
+            return web.json_response({'success': result.status in ('accepted', 'completed'), 'operation': result.as_dict()})
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            return web.json_response({'error': str(exc)}, status=400)
+        except Exception:
+            return web.json_response({'error': 'music_operation_unavailable'}, status=503)
+
+    async def handle_records(self, request):
+        """记录专用只读入口；不回落到任何设备操作或音频接口。"""
+        token = os.environ.get('OPEN_XIAOAI_TOKEN', '')
+        if not token or not hmac.compare_digest(request.headers.get('Authorization', ''), 'Bearer ' + token):
+            return web.json_response({'error': 'unauthorized'}, status=401)
+        app = get_app()
+        records = getattr(app, 'record_tools', None)
+        if records is None:
+            return web.json_response({'error': 'ambient_recording_disabled'}, status=503)
+        try:
+            data = await request.json()
+            result = await records.invoke('record_' + request.match_info['operation'], data, '查询对话记录')
+            return web.json_response({'success': True, 'data': result})
+        except (ValueError, TypeError, KeyError):
+            return web.json_response({'error': 'invalid_record_query'}, status=400)
+        except Exception:
+            return web.json_response({'error': 'record_store_unavailable'}, status=503)
 
     async def handle_xiaoai_command(self, request: web.Request) -> web.Response:
         """经受控接口提交一条自然语言原生指令，并返回持久化记录。"""
@@ -146,8 +342,8 @@ class APIServer:
                 if not isinstance(command, str) or not command.strip() or len(command) > 1000:
                     raise ValueError("text 必须是 1 到 1000 字的非空文本")
                 speed = data.get("speed", 1.0)
-                if type(speed) not in (int, float) or not 0.8 <= speed <= 2.0:
-                    raise ValueError("speed 必须在 0.8 到 2.0 之间")
+                if type(speed) not in (int, float) or not 0.5 <= speed <= 2.0:
+                    raise ValueError("speed 必须在 0.5 到 2.0 之间")
                 speaker_id = data.get("speaker_id")
                 if speaker_id is not None and (not isinstance(speaker_id, str) or len(speaker_id) > 128):
                     raise ValueError("speaker_id 无效")
@@ -175,10 +371,10 @@ class APIServer:
                 if action == "interrupt":
                     self._cancel_announcements()
                     await speaker.stop_device_audio()
-                    xiaoai = get_xiaoai()
-                    if xiaoai and hasattr(xiaoai, "stop_conversation"):
-                        xiaoai.stop_conversation()
                     return OperationOutcome("accepted", True, {"control_returned": True}, confirmation="accepted_only")
+                if action == "end_conversation":
+                    result = await EventManager.end_conversation()
+                    return OperationOutcome("completed", True, result, confirmation="completed")
                 if action == "wakeup":
                     accepted = await speaker.wake_up(awake=True, silent=parameters["silent"])
                     return OperationOutcome(
@@ -206,18 +402,22 @@ class APIServer:
     async def _announce_xiaoai(self, text: str, parameters: dict[str, Any]) -> None:
         """使用服务端豆包凭据进行阻塞播报，不接受 Agent 提供凭据或文件路径。"""
         config = self.config.get_app_config("tts.doubao", {})
-        if not config.get("app_id") or not config.get("access_key"):
+        if not config.get("api_key"):
             raise ValueError("Doubao TTS credentials not configured")
         speaker_id = parameters["speaker_id"] or config.get("default_speaker", "zh_female_vv_uranus_bigtts")
-        tts = DoubaoTTS(app_id=config["app_id"], access_key=config["access_key"],
+        tts = DoubaoTTS(api_key=config["api_key"],
                         resource_id=config.get("resource_id"), speaker=speaker_id)
-        play = open_xiaoai_server.tts_stream_play if config.get("stream", False) else open_xiaoai_server.tts_play
+        play = (
+            getattr(open_xiaoai_server, "tts_stream_play", None)
+            if config.get("stream", False)
+            else None
+        ) or open_xiaoai_server.tts_play
         self._cancel_announcements()
         token = open_xiaoai_server.begin_playback_session()
         self._announcement_tokens.add(token)
         try:
             await play(
-                text, app_id=config["app_id"], access_key=config["access_key"], resource_id=tts.resource_id,
+                text, api_key=config["api_key"], resource_id=tts.resource_id,
                 speaker=speaker_id, speed=parameters["speed"], format=tts.resolve_audio_format(text), sample_rate=24000,
                 emotion=parameters["emotion"], context_texts=parameters["context_texts"], playback_token=token,
                 explicit_language=parameters["explicit_language"], explicit_dialect=parameters["explicit_dialect"],
@@ -498,6 +698,19 @@ class APIServer:
                 status=500
             )
 
+    async def handle_device_readonly(self, request: web.Request) -> web.Response:
+        """Return fixed, read-only device diagnostics; never accepts commands."""
+        try:
+            speaker = get_speaker()
+            if not speaker:
+                return web.json_response(
+                    {"success": False, "error": "Speaker not initialized"}, status=503
+                )
+            return web.json_response({"success": True, "data": await speaker.get_readonly_diagnostics()})
+        except Exception as exc:
+            logger.error(f"[APIServer] Read-only device diagnostics failed: {type(exc).__name__}")
+            return web.json_response({"success": False, "error": "device_diagnostics_unavailable"}, status=503)
+
     async def handle_wakeup(self, request: web.Request) -> web.Response:
         """
         POST /api/wakeup
@@ -578,11 +791,10 @@ class APIServer:
         Request body:
             {
                 "text": "你好",                    # required
-                "app_id": "your_app_id",           # optional (uses config if not provided)
-                "access_key": "your_access_key",   # optional (uses config if not provided)
+                "api_key": "your_api_key",         # optional (uses config if not provided)
                 "resource_id": "your_resource_id", # optional (auto-detected based on speaker_id)
                 "speaker_id": "zh_female_cancan_mars_bigtts",  # optional, default voice
-                "speed": 1.0,                       # optional, 0.8-2.0
+                "speed": 1.0,                       # optional, 0.5-2.0
                 "blocking": true,                   # optional, default false
                 "emotion": "happy",                 # optional, emotion for multi-emotion speakers
                 "explicit_language": "zh",          # optional, e.g. zh or en
@@ -613,15 +825,14 @@ class APIServer:
             # Get credentials from request or config
             tts_config = self.config.get_app_config("tts.doubao", {})
 
-            app_id = data.get("app_id") or tts_config.get("app_id")
-            access_key = data.get("access_key") or tts_config.get("access_key")
+            api_key = data.get("api_key") or tts_config.get("api_key")
             # resource_id is now optional - will be auto-detected based on speaker
             resource_id = data.get("resource_id") or tts_config.get("resource_id")
             resource_id_for_log = resource_id or "<auto>"
 
-            if not all([app_id, access_key]):
+            if not api_key:
                 return web.json_response(
-                    {"success": False, "error": "Doubao TTS credentials not configured. Provide app_id and access_key in request or config.py"},
+                    {"success": False, "error": "Doubao TTS credentials not configured. Configure DOUBAO_TTS_API_KEY"},
                     status=400
                 )
 
@@ -647,8 +858,7 @@ class APIServer:
 
             # Create TTS instance (auto-detects resource_id if not provided)
             tts = DoubaoTTS(
-                app_id=app_id,
-                access_key=access_key,
+                api_key=api_key,
                 resource_id=resource_id,
                 speaker=speaker_id,
             )
@@ -661,15 +871,13 @@ class APIServer:
             use_stream = tts_config.get("stream", False)
             if use_stream:
                 async def play_tts_stream():
-                    play_fn = (
-                        open_xiaoai_server.tts_stream_play
-                        if blocking
-                        else open_xiaoai_server.tts_stream_play_background
-                    )
-                    await play_fn(
+                    # Keep the KWS guard alive for the full playback. The
+                    # native "background" helper returns after request
+                    # acceptance, which would reopen KWS while audio is still
+                    # coming from the speaker.
+                    await open_xiaoai_server.tts_stream_play(
                         text,
-                        app_id=app_id,
-                        access_key=access_key,
+                        api_key=api_key,
                         resource_id=tts.resource_id,
                         speaker=speaker_id,
                         speed=speed,
@@ -682,20 +890,21 @@ class APIServer:
                     )
 
                 if blocking:
-                    await play_tts_stream()
+                    guard = self._pause_kws_for_playback()
+                    try:
+                        await play_tts_stream()
+                    finally:
+                        self._resume_kws_after_playback(guard)
                 else:
-                    await play_tts_stream()
+                    self._create_background_task(
+                        self._play_with_kws_guard(play_tts_stream),
+                        "doubao_tts_stream",
+                    )
             else:
                 async def play_tts_audio():
-                    play_fn = (
-                        open_xiaoai_server.tts_play
-                        if blocking
-                        else open_xiaoai_server.tts_play_background
-                    )
-                    await play_fn(
+                    await open_xiaoai_server.tts_play(
                         text,
-                        app_id=app_id,
-                        access_key=access_key,
+                        api_key=api_key,
                         resource_id=tts.resource_id,
                         speaker=speaker_id,
                         speed=speed,
@@ -709,15 +918,21 @@ class APIServer:
                     logger.debug("[APIServer] Finished playing TTS audio")
 
                 if blocking:
+                    guard = self._pause_kws_for_playback()
                     try:
                         await play_tts_audio()
                     except Exception as e:
                         return web.json_response(
-                            {"success": False, "error": f"TTS playback failed: {str(e)}"},
+                            {"success": False, "error": f"TTS playback failed: {type(e).__name__}"},
                             status=500
                         )
+                    finally:
+                        self._resume_kws_after_playback(guard)
                 else:
-                    await play_tts_audio()
+                    self._create_background_task(
+                        self._play_with_kws_guard(play_tts_audio),
+                        "doubao_tts",
+                    )
 
             if blocking:
                 return web.json_response({
@@ -747,10 +962,10 @@ class APIServer:
                 f"[APIServer] Doubao TTS failed: "
                 f"speaker={speaker_id}, resource_id={resource_id_for_log}, "
                 f"format={resolved_format}, blocking={blocking}, stream={use_stream}, "
-                f"error={type(e).__name__}: {e}"
+                f"error={type(e).__name__}"
             )
             return web.json_response(
-                {"success": False, "error": str(e)},
+                {"success": False, "error": type(e).__name__},
                 status=500
             )
 

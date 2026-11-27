@@ -60,7 +60,7 @@ def validate_mixed_config(config: dict[str, Any]) -> None:
         raise ValueError("wakeup.routes 必须覆盖全部关键词，且只分流到 native 和 openai")
     if wakeup.get("before_wakeup") is not None:
         raise ValueError("混合模式使用 wakeup.routes，不执行 before_wakeup")
-    if openai.get("profile") != "xiaoai-doubao" or not str(openai.get("session_key", "")).startswith("agent:xiaoai-doubao:"):
+    if openai.get("profile") not in ("xiaoai-doubao", "xiaoai-doubao-readonly") or not str(openai.get("session_key", "")).startswith("agent:xiaoai-doubao:"):
         raise ValueError("混合模式需要 xiaoai-doubao profile 和对应 session_key")
     if not isinstance(openai.get("history_path"), str) or not openai["history_path"].strip() or openai.get("input_mode", "local_asr") != "local_asr":
         raise ValueError("混合模式需要持久化 history_path 和 local_asr 输入")
