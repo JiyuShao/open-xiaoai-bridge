@@ -1,7 +1,7 @@
 # 05: 原生操作由小爱豆包反馈并正确让出播放
 
 Status: ready-for-agent
-Execution: completed-mock (2026-10-29); real-hermes-device-pending
+Execution: software-complete; production-deployed; real-playback-interrupt-validated; human-acoustic-pending (2026-10-31)
 
 **Parent:** [小爱豆包 spec](../spec.md)
 
@@ -30,3 +30,7 @@ Execution: completed-mock (2026-10-29); real-hermes-device-pending
 音乐准备结果明确尚未提交，反馈完成后先恢复采音、标记交接，再提交一次音乐指令。随后退出对话，不插入提示音/录音/唤醒动作；取消反馈时只记录 rejected/cancelled_before_submit，不发送音乐。提交中取消仍保留真实 unknown 审计。TTS 返回成功/失败，反馈失败不提交准备中的音乐。默认聊天 session 延续，保存文字历史不包含可自动重放的工具请求。
 
 定向 4 项通过；完整回归 137 项（134 通过，3 真实服务测试跳过）。新增与变更的核心 OpenAI/语音工具/TTS 模块类型检查通过。两轴审查最终 Standards 0、Spec 0；审查指出交接后采音未恢复的问题已修复为提交音乐前恢复。后续再次文件唤醒与多轮联调在任务 06/07 补齐。真实 Hermes tool_calls 能力、原生静默抑制和播放器控制权仍待专用环境/真机验证，不以 Mock 冒充完成。未连接设备、未发声、未部署或 push。
+
+2026-10-31：software-complete; operation-and-feedback-mock-validated; native-device-actions-not-run。软件交付与生产部署分开记录；Hermes 使用独立纯文字合同、空服务器工具集，实际工具由 Bridge 白名单执行。验证和未执行项见 `docs/doubao-silent-validation.md` 的 2026-10-31 节；没有调用真实音箱、HA 写操作或重启生产服务。
+
+2026-10-31 最终收尾：用户允许低音量真机与卧室台灯测试后，已部署原生Hermes直连最终Bridge，完成自动验收。台灯最终off；Hermes/HA镜像与进程未变，生产HA只读、常驻记录关闭。原文字适配器/空工具集为已废弃的历史实现；以ADR-0005及 [最终报告](../../../docs/automated-acceptance.md) 为准。真实与Mock界限及真人待验收项见该报告。

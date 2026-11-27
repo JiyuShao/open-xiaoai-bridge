@@ -78,4 +78,10 @@ Hermes 不修改代码、不修改镜像、不改变人格、记忆、语种、�
 
 - The language and progress boundary is recorded in ADR-0008 and the terms are defined in the project glossary.
 - A capability probe may use a local Mock Hermes endpoint only. It must not be interpreted as evidence that the production endpoint supports streaming until a separate authorized read-only check exists.
+
+## 2026-11-02 用户审阅与收尾边界
+
+用户确认逐句播报、只播放 Hermes 自己生成的进度话术、阶段方言延续、单次语种覆盖后恢复、自然细微情绪、尾句只播一次及按真实结果反馈。混合唤醒部署默认开启流式，环境变量 `0` 保留回退路径。软件支持取消旧流；当前 LX06 部署不启用播放中自定义词打断，继续遵循 AEC 能力门。
+
+用户授权流式 Bridge 部署及普通对话验收，但明确暂停 HA 设备测试。后续真实日志只读分析，不自动发声、不操作 HA、不修改设备安全设置。逐句截尾修复及逐轮/逐句埋点验收见 [延迟验收记录](../../docs/streaming-latency-acceptance.md)。PCM 排空为时间线估计，不作为扬声器实际播放完成的设备回执。
 - The first measurable target is lower first-sentence latency while preserving current final reply correctness and cancellation safety; exact latency targets are to be recorded from silent fixtures rather than guessed from wall-clock tests.

@@ -42,11 +42,21 @@ WAKE_MODE=mixed OPENAI_ENABLE=1 python main.py --check
 
 需要持久化默认会话：可写 profile 使用 `agent:xiaoai-doubao:default`，HA 只读合同使用 `agent:xiaoai-doubao:readonly`。采用 [Hermes 原生直连](ambient-recording.md#hermes-原生直连)：Hermes 保留原有工具、skills、人格和记忆，加载项目 skill 直接调用鉴权后的 Bridge API。Bridge 不发送客户端工具表，不建立第二个 Agent；具体设备权限在执行接口校验。短期 transcript 使用原生 X-Hermes-Session-Id，完整工具轨迹由 Hermes 保存。
 
-### Hermes 流式对话（可选）
+### Hermes 流式对话
 
-将 `HERMES_CHAT_STREAMING_ENABLE=1` 写入服务器私有 `.env.services` 后，Bridge 才会对 Hermes 原生协议发送 `stream=true`。Bridge 复用一个 HTTP client，解析标准 SSE，按完整句子进入现有 TTS 路由；原始工具进度事件保持静默。每轮仍只发一个请求，VoiceDirective 继续由 Hermes 决定。首次启用前先运行本地静默夹具；若 Hermes 返回普通 JSON、畸形流或连接在首个文本前失败，Bridge 自动回退到完整响应。变量为 `0` 或未设置时沿用原有完整响应路径。
+混合唤醒部署默认使用 `HERMES_CHAT_STREAMING_ENABLE=1`，Bridge 对 Hermes 原生协议发送 `stream=true`。Bridge 复用一个 HTTP client，解析标准 SSE，按完整句子进入现有 TTS 路由；原始工具进度事件保持静默。每轮仍只发一个请求，VoiceDirective 继续由 Hermes 决定。首次部署前先运行本地静默夹具；若 Hermes 返回普通 JSON、畸形流或连接在首个文本前失败，Bridge 自动回退到完整响应。将变量设为 `0` 可回退到原有完整响应路径。
 
 流式验证仅使用 Mock Hermes 和 `tts_output_mode=record` 的静默接收器。生产验收前不要用真实 HA 写操作、不要重启生产容器，也不要让音箱播放测试音频。
+
+#### 逐句播报截尾与耗时排查（2026-11-02）
+
+用户反馈上一句尾音未结束就进入下一句。真实 PCM 日志回放显示，原排空计算用音频总时长减去从 TTS 请求开始计算的耗时，把合成等待误当成已播放时间；三条样本分别少等约 462、479、635 毫秒。下一次合成重启设备播放器时，尚未播放的尾音可能被截断。修复后阻塞与后台流式路径都按实际送出的 PCM 建立播放时间线，保留合成等待和供音停顿后的排空时间，取消仍受原播放 token 控制。
+
+`StreamPlayback` 日志使用随机 `turn`、`sentence` 序号和 `token` 关联入队、TTS 开始、TTS 返回及 Hermes 首字节/首文本/首句/结束耗时。Rust 的 `Drain complete` 明确标注 `estimated=true`：这是 PCM 字节数与单调时钟的排空估计，不是设备扬声器的实际完成回执。日志不包含聊天正文、密钥或 HA 参数。句子合成之间的等待可由 `tts_return` 到下一句实际音频开始的时间区分，不能把函数返回自动等同于声学验收通过。
+
+本次修复通过离线完整 Rust 编译、3 项 Rust 排空测试，以及补丁镜像内 27 项 Python 测试（各模块独立运行，`--network none`）。Bridge 已切换为 `xiaoai-ai:stream-drain-20261102`，健康接口返回 `healthy`、`speaker_ready=true`，重启计数为 0；Hermes/HA 容器 ID 与启动时间均未变化。回退 Compose 与私有环境保存在服务器 release `stream-drain-20261102` 内。未主动播放验收音频、未执行 HA 设备操作；真实尾音完整性等待用户复测。
+
+随后补齐首字节、ASR 和逐句耗时，当前生产镜像为 `xiaoai-ai:stream-metrics-20261102`。52 项 Python 定向回归、6 项 Rust 测试通过，健康状态与 Hermes/HA 未重启情况已核验。只读分析工具 `scripts/analyze_stream_latency.py` 输出脱敏指标，首次报告为 `no_samples`；用户正常对话后再读日志，不自动播放测试音频。完整指标定义、估算边界和剩余听感验收见 [流式耗时验收记录](streaming-latency-acceptance.md)。
 
 [混合容器示例](../docker-compose.mixed-wake.yml)默认只执行 `--check`，采用独立名称、测试 Token、卷和内部网络，不替换生产。Dockerfile 已包含两份模式配置；本次未构建或启动镜像。真实部署、网络放行和凭据配置不属于本次执行。
 

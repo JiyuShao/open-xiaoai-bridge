@@ -2,7 +2,11 @@
 
 Status: ready-for-agent
 Design: confirmed-product-boundaries; implementation-contracts-to-verify
-Execution: ticket-01-mock-validated; tickets-02-through-07-pending; real-hermes-pending; silent-tests-only; production-unchanged
+Execution: software-complete; native-hermes-production-deployed; automated-live-device-and-bedroom-light-validated; human-acoustic-acceptance-pending (2026-10-31)
+
+## 2026-10-31 用户修正：原生 Hermes 直接使用 Bridge
+
+Hermes 是大脑，继续使用现有服务及其人格、记忆、skills、工具。移除独立文字代理和禁用全部工具的实现，不修改或派生 Hermes 镜像。Bridge 通过原生 API 传递语音文字与声音回复要求；Hermes 经项目 skill 直接调用 Bridge HTTP 能力。`profiles/` 只描述语音通道，不覆盖 Hermes 全局 profile 或工具表。具体设备权限、确认、去重和审计仍由执行接口保证。下文的权限隔离要求限于设备接口和隔离测试，不解释为禁用 Hermes 工具。此段及 ADR-0005 优先于旧实现说明。
 
 ## Problem Statement
 
@@ -16,7 +20,7 @@ Execution: ticket-01-mock-validated; tickets-02-through-07-pending; real-hermes-
 
 新增“小爱豆包”，Hermes profile 为 `xiaoai-doubao`，唤醒词为“豆包豆包”，使用一个亲切、自然、简洁的默认人格和一个默认会话。同一个 Bridge 按唤醒词路由，原生入口继续使用原生能力，豆包入口使用 Hermes。
 
-普通回复由 Bridge 自动合成播放，默认音色为豆包 Vivi 2.0。Hermes 根据当前 session 上下文动态判断情绪、语种、方言与阶段偏好，用户明确要求优先。原生指令和播放控制统一由本项目的 `xiaoai-bridge` skill 提供，替代独立的 `xiaoai-tts` skill 入口，暂不直接接 HA。
+普通回复由 Bridge 自动合成播放，默认音色为豆包 Vivi 2.0。Hermes 根据当前 session 上下文动态判断情绪、语种、方言与阶段偏好，用户明确要求优先。原生指令、Home Assistant 控制、播报和播放控制统一由本项目的 `xiaoai-bridge` skill 提供，替代独立的 `xiaoai-tts` skill 入口；原生小爱与 Home Assistant 按已确认的路由规则协作。
 
 先交付可在独立服务器环境验证的静默闭环：文字或文件音频输入、Hermes 回复、声音要求、假音箱操作、持久化操作记录和音频文件输出。真实设备声学及原生业务验收另行等待用户允许。
 
@@ -55,12 +59,17 @@ Execution: ticket-01-mock-validated; tickets-02-through-07-pending; real-hermes-
 31. 作为维护者，我希望测试 Agent 无权调用生产音箱或生产工具，以防测试产生真实操作。
 32. 作为维护者，我希望新功能沿用现有应用生命周期、会话控制与 TTS 路由，以避免形成平行架构。
 33. 作为维护者，我希望测试结果区分 Mock、真实模型服务和真实设备证据，以便准确判断交付状态。
+34. 作为使用者，我希望豆包能控制 Home Assistant 中的非米家设备，以补充原生小爱的能力范围。
+35. 作为使用者，我希望通过语音创建、查看、修改和删除场景与自动化，以免手工编辑规则。
+36. 作为使用者，我希望安排一次性或周期性定时任务和提醒，以便设备操作与消息按时发生。
+37. 作为使用者，我希望查询设备过去的状态、持续时间、触发来源和传感器统计，以便回顾家庭活动。
+38. 作为维护者，我希望 Agent 只能使用受控语义工具，不能通过确认流程获得任意 shell 或设备运维权限。
 
 ## Implementation Decisions
 
 - 以已确认领域词表与“小爱豆包自动播报聊天回复，操作优先委托原生小爱”的 ADR 为产品边界。本功能独立于原生唤醒一期和常驻记录需求，不改变它们的既有完成状态。
 - 同一个 Bridge 承载原生与 Hermes 路由，调整当前 `NATIVE_WAKE_ENABLE` 互斥设计。制定明确的模式选择与旧配置迁移规则，保留可验证的纯原生运行路径；不能只删除启动校验后任意混用所有后端。统一命令行、容器、模型准备和启动检查的语义，非法组合在建立设备连接前失败。
-- 沿用应用主循环和既有设备状态入口，不建立第二套业务事件循环或全局设备状态。协议接入、会话策略和播放责任分别落在现有边界。
+- 沿用应用主循环和既有设备状态入口，不建立第二套业务事件循环或全局设备状态。协议接入、会话策略、Home Assistant 工具和播放责任分别落在现有边界。
 - Hermes profile 使用 `xiaoai-doubao`，展示名“小爱豆包”，一个默认人格和默认会话。Bridge 现有 OpenAI 兼容通道可复用，但其 session 请求头不能被直接当作 Hermes profile 已隔离、工具已授权或聊天历史已持久化的证据。
 - 在独立环境验证目标 Hermes 的 profile 选择、工具权限、会话记忆与响应形式。明确一方负责可恢复的聊天上下文，避免客户端历史与服务端记忆重复叠加；提供新会话入口，不依赖当前内存历史实现重启恢复。
 - 普通对话每轮得到可朗读文字及声音要求，并经统一 TTS 路由自动播报。具体返回格式通过现有兼容通道的行为验证确定，不预设 Hermes 已支持任意结构化字段或 JSON schema 强制输出。
@@ -69,8 +78,13 @@ Execution: ticket-01-mock-validated; tickets-02-through-07-pending; real-hermes-
 - 豆包 TTS 2.0 的声音指令使用 `context_texts`，按当前官方协议设置所在位置与编码，列表只使用一条有效指令。语种与方言显式参数按音色能力映射；不把多情感音色的固定情绪枚举当作 Vivi 已支持的全部控制方式。
 - 更新 Python 与 Rust 的语音参数传递，覆盖流式和非流式路径，不将语种继续固定为中文。鉴权适配用户实际申请的 TTS 凭据形式，凭据只进入私有运行配置，不写入仓库、提示词或日志。
 - Vivi 不可用时允许原生 TTS 降级并记录原因，降级不保证情绪、方言和语种效果一致。在静默环境中，所有降级也必须落到假音箱或文件输出，不得触达真实设备。
-- `xiaoai-bridge` skill 统一封装原生命令与播放、打断、唤醒、状态等已需要的控制能力，迁移现有 `xiaoai-tts` 调用和说明。普通回复仍自动播放，不要求模型为每句回复调用播放工具。
+- `xiaoai-bridge` skill 统一封装原生命令、Home Assistant 控制、播报、打断和状态等已需要的控制能力，迁移现有 `xiaoai-tts` 调用和说明。正式播报操作名为 `xiaoai_announce`。普通回复仍自动播放，不要求模型为每句回复调用播放工具。
 - 原生文字指令复用现有 `ask_xiaoai` 能力，经受控接口提交，不向 Agent 开放任意 shell。自然语言参数不能直接拼入未安全转义的 shell 命令；在测试中覆盖引号和特殊字符。
+- Home Assistant 通过受限工具提供设备状态查询、服务调用、场景、自动化、定时任务和历史查询。设备控制默认优先走 HA/Bridge 语义工具；只有用户明确指定“原生小爱”时才提交给 `xiaoai_command`。HA 不可用或不支持时先说明并询问是否切换原生路径；用户明确指定路径时覆盖默认路由；不确定时先询问，不同时执行。
+- 首版工具分为只读查询、普通副作用和后台授权三类。只读工具无需确认；普通明确低风险请求直接执行，高风险、歧义和规则保存前确认；场景、自动化和定时任务创建时确认一次，目标、动作、时间或重复方式变化时重新确认。
+- `xiaoai_command` 的结果统一区分 `accepted`、`completed` 和 `unknown`。只有明确业务证据才可播报完成；超时、重启或断线后的未知结果不自动重放。`run_shell`、`set_boot`、`set_mic`、`abort_xiaoai`、任意设备端脚本和任意服务器文件播放不进入 Agent 工具表。
+- Home Assistant 场景和自动化只管理本系统创建的对象，不修改用户已有规则；删除前明确确认。定时任务触发失败记录为 `missed` 或 `failed`，不自动补执行设备动作，提醒失败可在恢复后报告。
+- 复用现有 1Panel Home Assistant 和 Hermes 容器，不新建或重部署。Recorder 目标保留 365 天，并通过 include/exclude 只记录家庭控制、告警和历史查询需要的实体；保留自动 purge/repack，观察数据库增长和查询延迟。
 - 豆包发起的操作由 Hermes 反馈，需验证静默提交能否抑制原生播报，并关联原生返回与本次请求。当前布尔返回只证明接口层受理，不能证明业务完成。缺少可读回结果时仅报告已提交但未确认；不承诺能读取全部原生技能的结果。
 - 工具操作使用可关联的请求标识。相同请求重复到达不重复执行，超时、进程重启或结果未知不触发自动重放；新的有意请求与重复投递必须区分。
 - 操作记录持久化保存时间、session、操作指令、参数、受理情况、实际返回、错误及确认程度。请求发送前后均有可追踪状态，异常中止不伪装为完成；记录保留到主动删除，不记录凭据，不额外录制整段聊天。
@@ -96,7 +110,7 @@ Execution: ticket-01-mock-validated; tickets-02-through-07-pending; real-hermes-
 
 ## Out of Scope
 
-- 直接接入 HA、调用 HA 工具及配置实体权限。
+- 未经工具层约束的任意 HA 服务、实体或权限管理。
 - 多角色、多家庭成员身份识别和多音色切换。
 - 跨 session 的长期声音偏好画像。
 - 新建常驻录音、说话人识别、自然日日报或自动摘要。
@@ -105,6 +119,7 @@ Execution: ticket-01-mock-validated; tickets-02-through-07-pending; real-hermes-
 - 保证正在播报时两个自定义词可靠打断、全双工说话或同时保留两个活动助手。
 - 当前阶段的真机连接、真实原生命令调用、生产部署/重启、音箱发声和试听验收。
 - 自动刷机、设备启动项、SSH 或固件修改。
+- 将底层设备运维接口暴露给 Hermes，或把用户确认当作任意 shell 执行的授权。
 
 ## Further Notes
 
@@ -115,3 +130,7 @@ Execution: ticket-01-mock-validated; tickets-02-through-07-pending; real-hermes-
 原生反馈的静默控制与业务结果获取、Hermes profile/tool 隔离与逐轮声音信息返回，都是需要实现验证的技术契约。未验证前可运行完整 Mock 闭环，不可声称对应真实能力已经可用；无法满足时明确记录限制，不偷换为原生音色回应或重复发令。
 
 首个闭环建议从文字输入到 Hermes 回复与声音要求、测试输出及操作记录开始。后续任务均按能独立验证的行为拆分，最后汇总服务器静默报告；真实设备验收另行获得用户允许后进行。
+
+## 2026-10-31 最终自动验收
+
+用户已授权取消静默，继续低音量；生产Bridge已部署最终修复。真实原生Hermes续接/工具、HA读取、仅卧室台灯开关（最终off）、文件ASR→Hermes→Vivi→音箱及打断均有证据；207项回归204通过、3项OpenClaw实测跳过。新进程恢复同一测试会话和声音阶段偏好通过。Hermes/HA原容器与镜像未变；常驻记录仍关闭、生产HA仍只读。其他写操作/自动化/提醒仍为Mock；真人远场与听感待人工验收。完整证据见 [自动验收](../../docs/automated-acceptance.md)。本段更新本spec此前的静默/未部署执行状态，历史记录保留。

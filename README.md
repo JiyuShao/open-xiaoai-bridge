@@ -136,9 +136,11 @@ OPEN_XIAOAI_TOKEN=your-secret-token API_SERVER_ENABLE=1 ./scripts/start.sh
 | `AUDIO_INPUT_ENABLE` | 启用音频输入（关闭后小智/KWS/local\_asr不可用） | 启用            |
 | `API_SERVER_HOST`    | API 监听地址    | `127.0.0.1`   |
 | `API_SERVER_PORT`    | API 监听端口    | `9092`        |
-| `OPEN_XIAOAI_TOKEN`  | Client 鉴权 token，设置后仅持有相同 token 的 Client 才能连接 | 不鉴权 |
+| `OPEN_XIAOAI_TOKEN`  | Client 与 HTTP Bearer 鉴权；HTTP 对外监听时必填 | 留空 |
 | `CONFIG_PATH`        | 自定义配置文件路径   | `./config.py` |
 | `LOGLEVEL`           | 日志级别        | `INFO`        |
+
+配置 Token 后，HTTP 接口除 `/api/health` 外均要求 `Authorization: Bearer <token>`。HTTP 监听非回环地址且没有 Token 时拒绝启动。原生 Hermes 通过同一 Docker 网络加载项目 `xiaoai-bridge` skill 直连 Bridge，部署与会话约定见[原生直连说明](docs/ambient-recording.md#hermes-原生直连)。
 
 ***
 
@@ -400,7 +402,7 @@ Bridge 的 TTS provider 配置跟随各个后端，配置层级保持不变：
 | `tts_provider` | 运行位置 | 额外配置 |
 |---|---|---|
 | `xiaoai` | 音箱本地原生 TTS | 无，音色由小爱设备决定 |
-| `doubao` | 火山引擎云端 TTS | `tts.doubao`，需要 `app_id` 和 `access_key` |
+| `doubao` | 火山引擎云端 TTS | `tts.doubao`，需要 `DOUBAO_TTS_API_KEY` |
 | `openai` | 官方 OpenAI 或其他兼容服务 | `tts.openai` |
 | `mlx_audio` | Mac 本地 MLX-Audio 服务 | `tts.mlx_audio` |
 
@@ -417,13 +419,14 @@ Bridge 的 TTS provider 配置跟随各个后端，配置层级保持不变：
 
 ### 豆包 TTS
 
-先在 [火山引擎语音合成控制台](https://www.volcengine.com/docs/6561/1871062) 开通服务，然后配置鉴权信息和默认音色：
+在语音控制台创建 API Key，填入服务器私有 `.env.services` 的 `DOUBAO_TTS_API_KEY`。控制台名称只是备注，不参与鉴权。配置通过 Compose 注入，代码不保存密钥。当前 HTTP 合成接口使用 `X-Api-Key`，参见[官方文档](https://docs.volcengine.com/docs/doubao-voice/unidirectional-streaming-text-to-speech-http?lang=zh)。
+
+Python 配置读取注入变量和默认音色（示例需 `import os`）：
 
 ```python
 "tts": {
     "doubao": {
-        "app_id": "你的 App ID",
-        "access_key": "你的 Access Key",
+        "api_key": os.environ.get("DOUBAO_TTS_API_KEY", ""),
         "default_speaker": "zh_female_vv_uranus_bigtts",
         "audio_format": "pcm",
         "stream": True,
@@ -868,7 +871,7 @@ async def after_wakeup(speaker, source=None, session_key=None):
 | 值          | 效果       | 说明                                                    |
 | ---------- | -------- | ----------------------------------------------------- |
 | `"xiaoai"` | 小爱原生 TTS | 零配置即可使用，音色由设备决定                                       |
-| 豆包音色 ID    | 豆包语音合成   | 需配置 `tts.doubao` 的 `app_id` 和 `access_key`，详见 [TTS 配置](#-tts-配置) |
+| 豆包音色 ID    | 豆包语音合成   | 需配置 `tts.doubao.api_key`（由 `DOUBAO_TTS_API_KEY` 注入），详见 [TTS 配置](#-tts-配置) |
 
 如果希望不同 Agent 使用不同音色，可以配置 `openclaw.agent_tts_speakers`。它会根据当前 `session_key` 中的 `agentId` 选择对应音色；未命中时回退到 `openclaw.tts_speaker`。
 
@@ -890,9 +893,9 @@ async def after_wakeup(speaker, source=None, session_key=None):
 
 ### 🧩 Skills
 
-`skills/xiaoai-bridge/` — Agent 通过受控 HTTP API 提交静默原生指令、播报通知、查询状态和打断，并查询持久化操作记录。正式动作名为 `xiaoai_command`、`xiaoai_announce`、`xiaoai_status`、`xiaoai_interrupt`；唤醒仅保留为 Bridge 调度 API。
+`skills/xiaoai-bridge/` — Agent 通过受控 HTTP API 提交静默原生指令、播报通知、查询状态、停止播放或结束混合会话，并查询持久化操作记录。正式动作名为 `xiaoai_command`、`xiaoai_announce`、`xiaoai_status`、`xiaoai_interrupt`、`xiaoai_end_conversation`；唤醒仅保留为 Bridge 调度 API。
 
-工具调用使用 `POST /api/xiaoai/{command|announce|status|interrupt}`。每次新的动作使用新的 `request_id`；重复投递沿用原标识，不重复执行。同标识对应不同参数会拒绝。通过 `GET /api/xiaoai/operations` 或 `GET /api/xiaoai/operations/{request_id}` 查询，用户主动清理使用 `DELETE /api/xiaoai/operations/{request_id}`（在途记录不可删除）。
+工具调用使用 `POST /api/xiaoai/{command|announce|status|interrupt|end_conversation}`。`xiaoai_interrupt` 只停止播放；`xiaoai_end_conversation` 才清理 Hermes/OpenAI 控制器、任务、TTS、录音、KWS 和会话灯效。每次新的动作使用新的 `request_id`；重复投递沿用原标识，不重复执行。同标识对应不同参数会拒绝。通过 `GET /api/xiaoai/operations` 或 `GET /api/xiaoai/operations/{request_id}` 查询，用户主动清理使用 `DELETE /api/xiaoai/operations/{request_id}`（在途记录不可删除）。
 
 原生返回的 `accepted` 只证明接口受理，超时、断线或重启中断为 `unknown`，都不能报告业务完成，也不会自动重试。记录保留脱敏后的协议返回；`parameters.evidence=mock` 明确标记测试结果，真实静默效果及业务结果采集仍待设备验收。
 

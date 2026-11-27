@@ -1,7 +1,7 @@
 # 07: Docker 服务器隔离静默验收
 
 Status: ready-for-agent
-Execution: completed-mock (2026-10-29); real-services-and-device-pending
+Execution: software-complete; production-deployed-after-authorization; automated-acceptance-complete; human-acoustic-pending (2026-10-31)
 
 **Parent:** [小爱豆包 spec](../spec.md)
 
@@ -26,3 +26,7 @@ Execution: completed-mock (2026-10-29); real-services-and-device-pending
 ## Comments
 
 服务器141项（138通过、3真实服务跳过），隔离探针与新容器恢复均通过。详见 docs/doubao-silent-validation.md。Rust真实WebSocket整链和真实服务未执行，不计入Mock成功；双轴审查0未解决问题。
+
+2026-10-31：software-complete; isolated-server-and-live-readonly-services-validated; production-unchanged。软件交付与生产部署分开记录；Hermes 使用独立纯文字合同、空服务器工具集，实际工具由 Bridge 白名单执行。验证和未执行项见 `docs/doubao-silent-validation.md` 的 2026-10-31 节；没有调用真实音箱、HA 写操作或重启生产服务。
+
+2026-10-31 最终收尾：用户允许低音量真机与卧室台灯测试后，已部署原生Hermes直连最终Bridge，完成自动验收。台灯最终off；Hermes/HA镜像与进程未变，生产HA只读、常驻记录关闭。原文字适配器/空工具集为已废弃的历史实现；以ADR-0005及 [最终报告](../../../docs/automated-acceptance.md) 为准。真实与Mock界限及真人待验收项见该报告。

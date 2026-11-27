@@ -1,7 +1,7 @@
 # 01: 小爱豆包文字对话与默认会话
 
 Status: ready-for-agent
-Execution: completed-mock (2026-10-28); real-hermes-pending
+Execution: software-complete; native-hermes-production-deployed; test-session-fresh-process-recovery-validated; human-acoustic-pending (2026-10-31)
 
 **Parent:** [小爱豆包 spec](../spec.md)
 
@@ -27,3 +27,9 @@ Execution: completed-mock (2026-10-28); real-hermes-pending
 复用 OpenAIManager 的发送和响应链路，可选 SQLite 会话历史以客户端上下文为唯一来源，默认保留最近 20 条消息。新会话清空上下文并原子更换远端会话标识，旧会话的迟到保存不可覆盖新会话。未启用持久化的现有后端继续使用内存历史。失败不加入成功历史，不自动重发；超时与关闭均取消未结束的网络任务。
 
 2026-10-29：补充 SQLite 锁住期间请求超时的回归测试。会话保存取消时通知后台线程，并用提交锁保护取消标记与提交的临界区；线程拿到锁后回滚，避免调用者已收到失败后迟到写入历史；建表初始化失败时也会关闭连接。5 项命令行行为测试、完整离线回归 89 项（3 项真实服务测试跳过）通过；mypy 使用显式包基准和跳过无关导入检查通过，compileall 与 diff check 通过。测试仍只连接本进程回环 Mock，未连接设备、TTS 或生产服务。
+
+2026-10-31：software-complete; real-hermes-text-validated; production-not-deployed。软件交付与生产部署分开记录；Hermes 使用独立纯文字合同、空服务器工具集，实际工具由 Bridge 白名单执行。验证和未执行项见 `docs/doubao-silent-validation.md` 的 2026-10-31 节；没有调用真实音箱、HA 写操作或重启生产服务。
+
+2026-10-31 用户修正后：移除独立文字 Agent，使用现有原生 Hermes API、skills、工具及会话数据库直连 Bridge；原生镜像和进程未修改。真实两轮续接与 skill→Bridge→HA 实体读取已通过，全部静默，HA 只读。旧纯文字合同/空工具集说明为历史实现，现由 ADR-0005 取代；设备发声和写操作未在本轮验收。
+
+2026-10-31 最终收尾：用户允许低音量真机与卧室台灯测试后，已部署原生Hermes直连最终Bridge，完成自动验收。台灯最终off；Hermes/HA镜像与进程未变，生产HA只读、常驻记录关闭。原文字适配器/空工具集为已废弃的历史实现；以ADR-0005及 [最终报告](../../../docs/automated-acceptance.md) 为准。真实与Mock界限及真人待验收项见该报告。

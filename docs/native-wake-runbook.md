@@ -2,6 +2,8 @@
 
 ## 当前状态
 
+截至 2026-10-27，生产容器名与 Compose 项目名统一为 `xiaoai-ai`，服务名为 `bridge`，镜像使用 `xiaoai-ai:20261027-ffde3013c456`。下文旧容器名和镜像名属于对应日期的历史记录；当前操作容器应使用 `docker logs xiaoai-ai`、`docker exec xiaoai-ai ...`。
+
 本地分支 `feature/native-wake` 已实现 `NATIVE_WAKE_ENABLE=1` 独立模式。默认新词是用户确认的“理想同学”，命中后只调用 `SpeakerManager.wake_up(awake=True, silent=False)`。等原生反馈后再说指令。原厂词继续由设备处理。
 
 已完成软件替身测试、Docker 镜像构建，以及两轮真实 KWS/VAD + 假 Client 静默验证。用户确认的新词为“理想同学”；合成阳性音频每轮触发 1 次，阴性音频每轮 0 次。2026-10-25 已在一台 LX06 上完成刷机、Client 安装与开机自启，真人新词唤醒、原生指令、原厂词和重启恢复通过首轮验收；播放中唤醒、远场与逐项原生功能对照仍待补，详见[真机安装与一期验收](#2026-10-25-真机安装与一期验收)。
@@ -45,7 +47,7 @@ bash scripts/native-wake.sh --check
 
 此命令共用 `main.py --check`：检查模式、Token 是否设置、Python 配置是否可加载、词表和冷却/超时参数，以及六个非空模型文件并输出摘要。不会加载声学模型、生成词表、安装依赖或启动监听。检查优先使用 `.venv/bin/python` 3.12+，否则通过 uv 的离线缓存选择 3.12+；没有合适解释器时明确失败，不下载 Python。Token 值不会输出。自定义 Python 配置文件会被执行，应保持其顶层代码没有网络或设备副作用。
 
-Token 通过本机私有环境设置，不发送到聊天、不写进版本库。仓库 `.env.example` 是字段说明；脚本不自动加载 `.env`。
+Token 通过私有环境设置，不发送到聊天、不写进版本库。统一模板为 `.env.services.example`，服务器填写 `.env.services` 并通过 Compose `env_file` 注入；脚本不自动加载环境文件。
 
 ## 准备就绪并获部署授权后启动
 
@@ -69,7 +71,9 @@ bash scripts/native-wake.sh
 
 - 原生模式绕过 `before_wakeup` 示例 hook、外部 ASR 接管、停止原生播放和 Bridge 连续对话增强。
 - KWS 复用自身的 Silero VAD 门控，不启动外部对话 VAD 线程，不预热全文 ASR，也不查询小智 OTA 或改写其设备 ID。
-- 原版 Rust 服务在 Client 连接后仍可能播放“已连接”提示；没有将其改成额外的 Agent 播报。
+- Client 连接后不再播放“已连接”提示，自动连接与采音照常启动。
+
+2026-10-26：移除 Rust 连接初始化中的播报调用，重新编译扩展后以当前真机镜像为底仅替换该扩展，保留已部署的高通与预卷修复。镜像 `xiaoai-native-wake:silent-connect-device`（`ffde3013c456`）已部署，Client 自动重连；旧镜像保留为 `xiaoai-native-wake:before-silent-connect`。原生唤醒离线测试 12 项通过；实际开机听感待用户确认。
 - 模型或关键词准备失败时返回非零，且不启动设备监听；生成词表为空时保留旧词表并停止启动。原生模式退出会停止 KWS、注销输入流、取消 Python 服务任务并回收事件循环与线程。设备服务异常或意外返回会让进程失败退出。
 - 原生模式的 HTTP API 默认关闭，显式设为开启同样拒绝；本期不提供手动开启例外。外部 AI 模式保留原有 API 配置。
 - 普通外部 AI 模式仍沿用启动脚本的模型下载行为，关键词生成交给统一入口；原生模式不走该下载分支。
@@ -355,3 +359,39 @@ docker exec -e PYTHONPATH=/app xiaoai-lixiang-wake-test /app/.venv/bin/python /t
 - 上述改动已在容器 `xiaoai-lixiang-wake` 生效（启动日志带 `高通:[200.0Hz], 预卷:[320ms]`）。因为镜像重新 build 受网络阻塞，本次用 `docker cp` 把文件写进容器后 `docker commit` 回 `xiaoai-native-wake:validation`，再 `docker compose --env-file ../device.env -f docker-compose.device.yml up -d --force-recreate` 重建；同时把 `LOGLEVEL` 恢复为 `INFO`。**这是镜像快照而非可复现构建**：下次能联网时仍需按 `Dockerfile` 正常 build，并从仓库源码核对容器内的 `core/services/audio/{stream.py,kws/__init__.py}`。
 - 远场样本只有 5 条，3/5 不是验收数字；真人实时复测（5 声提示音 × 2 轮）尚未完成。
 - 采集侧没有硬件增益控制可用（`amixer -c 0 scontrols` 只有播放侧 `mysoftvol`/`notifyvol` 与 PDM 参数），实测远场语音只占 16 位数据的约 7–8 位；上一节“`>>8` 是远场能识别的前提”仍然成立，不要改成 `>>16`。
+
+## 2026-10-26：按 1Panel 布局准备持久化目录
+
+用户确认常驻记录的数据目录后，已创建宿主机 `/mnt/data/docker/1panel/1panel/apps/xiaoai-ai/xiaoai-ai/data/`，并以读写绑定挂载到生产容器 `xiaoai-lixiang-wake` 的 `/data/`。这与现有 Home Assistant、Hermes 的目录层级一致；不代表应用已注册到 1Panel。目录权限为 root:root / 700，当前生产容器以 root 运行。
+
+已在服务器 `/mnt/data/xiaoai-native-wake/source/docker-compose.device.yml` 中加入挂载，修改前备份为同目录 `docker-compose.device.yml.before-storage.mOoeke`。挂载使用 `create_host_path: false`，后续部署需保留宿主机目录。原有模型和配置仍使用原挂载路径。
+
+此次仅调整存储挂载，使用当前镜像 `sha256:ffde3013c45641e3852cea162c72ff8da9d3c768cd8591b2645af0ed97110da9` 重建容器，未修改启动开关或设备监听地址。重建后日志确认 KWS 启动、音频输入启用以及 Client 重新连接；最终检查容器 running、重启计数为 0。
+
+持久化验证通过：临时容器写入并同步测试文件，删除该容器后生产容器仍能读取，新建的临时容器再次读取成功，随后删除测试文件。该结果验证绑定目录的数据独立于容器生命周期，不代表常驻转写及任务恢复功能已经实现。
+
+仓库提供可选的 `docker-compose.storage.yml`，已同步服务器并与生产 Compose 组合校验通过。它适用于服务名为 `bridge` 的设备编排，默认绑定上述目录，可用 `XIAOAI_DATA_DIR` 覆盖。生产基础文件已直接包含同一挂载，日常启动继续沿用原命令即可。常驻记录实现范围见[首版说明](../.scratch/ambient-recording/spec.md)。
+
+## 2026-10-27：统一生产镜像与容器命名
+
+用户确认后，生产 Compose 的 `name` 与 `container_name` 已改为 `xiaoai-ai`，服务名仍为 `bridge`，镜像改用 `xiaoai-ai:20261027-ffde3013c456`。版本标签由命名日期和镜像 ID 前缀组成；本次仅对既有镜像增加标签，没有重新构建，镜像内容仍为 `sha256:ffde3013c45641e3852cea162c72ff8da9d3c768cd8591b2645af0ed97110da9`，也不改变此前镜像快照的可复现构建限制。
+
+生产 Compose 仍位于 `/mnt/data/xiaoai-native-wake/source/docker-compose.device.yml`，私有环境文件仍为 `/mnt/data/xiaoai-native-wake/device.env`。修改前备份为 `docker-compose.device.yml.before-naming.ePCfhk`，旧镜像标签保留。端口、启动开关、模型、配置和 `/data` 挂载沿用原值。
+
+切换后已验证 Compose 及存储覆盖文件组合有效，容器 running、重启计数为 0，KWS 启动、Client 自动重连，`/data` 临时文件读写正常且已清理。新项目使用 `xiaoai-ai_default` 网络；旧容器 `xiaoai-lixiang-wake` 及无连接的旧默认网络已清理。此轮没有更改语音识别或记录功能。
+
+当前启动命令：
+
+```bash
+docker compose --env-file /mnt/data/xiaoai-native-wake/device.env -f /mnt/data/xiaoai-native-wake/source/docker-compose.device.yml up -d --no-build --pull never bridge
+```
+
+回滚命名时先停止并移除新项目容器，再恢复上述命名备份后按原命令启动；绑定目录与旧镜像仍在。不要在同一监听端口同时启动新旧两套项目。
+
+## 2026-11-01：可选能力启用与设备安全收尾
+
+用户确认启用全部按需功能，并将设备安全范围限定为“只读核查和服务器备份”。生产服务器上的 `xiaoai-ai` 已从 `xiaoai-ai:device-readonly-20261101` 启动，内容 ID 为 `sha256:12bd1e8e5a6dd62e64d79a6ed5c9ea442227c839ef1dd0a13aeea0956593de9c`；环境开关为 `WAKE_MODE=mixed`、`HA_READ_ONLY=0`、`AMBIENT_RECORDING_ENABLE=1`，容器重启次数为 0。原有回退容器、私有环境和数据快照保留。
+
+Home Assistant 已在备份后加入 Recorder：`purge_keep_days: 365`、`auto_purge: true`、`auto_repack: true`，只 include 用户已提供的温度实体，并排除 RSS/linkquality 传感器；配置校验和重启后校验均通过。Bridge 启动后已创建 `/data/ambient-recording/capture.json`、当日缺口和日报任务文件；常驻记录不自动播报，记录中的指令不触发设备动作。
+
+新增受鉴权的 `GET /api/xiaoai/device-readonly`，只执行固定读取命令，不接受 shell 参数。实机只读结果为：型号 `LX06`、当前启动槽 `boot0`、麦克风 `on`、LEDE 固件标识、`show_led`/`shut_led` 均存在、Client 进程运行；本轮没有执行刷机、分区写入、启动槽切换、重启音箱或播放。诊断 JSON、Bridge/HA 数据、私有环境、固件/Client/Flash 制品和 SHA256 清单保存在服务器 `/mnt/data/xiaoai-native-wake/backups/device-safety-20261101T053321Z/`，私有文件权限为 600。

@@ -1,0 +1,10 @@
+# 与包含 bridge 服务的设备 Compose 文件组合，给常驻记录预留持久化目录。
+# 宿主机目录需提前创建；此文件只提供挂载，不会启用录音或转写功能。
+services:
+  bridge:
+    volumes:
+      - type: bind
+        source: ${XIAOAI_DATA_DIR:-/mnt/data/docker/1panel/1panel/apps/xiaoai-ai/xiaoai-ai/data}
+        target: /data
+        bind:
+          create_host_path: false

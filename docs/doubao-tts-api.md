@@ -1,3 +1,5 @@
+> 本文件为旧版 WebSocket 接口资料，包含历史 App ID / Access Key 鉴权方式。当前项目 HTTP 合成使用 `DOUBAO_TTS_API_KEY` → `X-Api-Key`，以[新版官方 HTTP 文档](https://docs.volcengine.com/docs/doubao-voice/unidirectional-streaming-text-to-speech-http?lang=zh)及 `.env.services.example` 为准。
+
 <span id="59c38493"></span>
 # 语音合成大模型API列表
 根据具体场景选择合适的语音合成大模型API。
@@ -312,11 +314,18 @@ TTS服务参数具体如下：
 | | | | | | \
 |req_params.additions.explicit_dialect |\
 |（明确方言） |\
-| |明确方言，目前仅`zh_female_vv_uranus_bigtts`音色支持以下三种方言： |\
+| |明确方言。当前 Vivi 2.0（`zh_female_vv_uranus_bigtts`）的官方枚举为以下八项： |\
 | | |\
 | |* dongbei（东北话） |\
+| |* yue（粤语） |\
+| |* beijing（北京话） |\
+| |* henan（河南话） |\
+| |* tianjin（天津话） |\
+| |* shanghai（上海话） |\
 | |* shaanxi（陕西话） |\
 | |* sichuan（四川话） |\
+| | |\
+| |官方音色列表与 API 参数说明见[火山引擎音色列表](https://docs.volcengine.com/docs/doubao-voice/tone-list-3?lang=zh)和[端到端实时语音 API](https://docs.volcengine.com/docs/doubao-voice/end-to-end-real-time-voice-full-duplex-version?lang=zh)。旧版单向 HTTP 资料只列前三项，不能作为当前 Vivi 2.0 完整枚举。 |\
 | | |\
 | |参数情况举例说明： |\
 | | |\

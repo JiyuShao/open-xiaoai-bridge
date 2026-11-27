@@ -1,0 +1,37 @@
+name: netease-cloud-music-api
+
+# 独立于 xiaoai-ai、Hermes 和 Music Assistant 的网易云 API 服务。
+# 服务器上的 1Panel 应用目录会保存 Compose、Dockerfile 和 data；账号
+# Cookie/登录状态只进入该应用的 data 目录，不进入本仓库或 Bridge 环境变量。
+services:
+  netease-cloud-music-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        NETEASE_API_VERSION: ${NETEASE_API_VERSION:-4.41.1}
+    image: ${NETEASE_API_IMAGE:-netease-cloud-music-api:4.41.1}
+    container_name: netease-cloud-music-api
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      PORT: 3000
+    volumes:
+      - type: bind
+        source: ${NETEASE_DATA_DIR:-/mnt/data/docker/1panel/1panel/apps/netease-cloud-music-api/netease-cloud-music-api/data}
+        target: /app/data
+        bind:
+          create_host_path: false
+    networks:
+      - hermes_native
+    ports:
+      - "${NETEASE_BIND_ADDRESS:-192.168.1.2}:${NETEASE_PORT:-3000}:3000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+networks:
+  hermes_native:
+    external: true
+    name: 1panel-network

@@ -1,7 +1,7 @@
 # 04: 原生小爱与小爱豆包的混合唤醒路由
 
-Status: ready-for-agent
-Execution: completed-mock (2026-10-29); real-acoustics-device-pending; silent-tests-only
+Status: software-complete; production-safe-rollback; custom-barge-in-pending-aec (2026-11-01)
+Execution: software-complete; production-deployed; synthetic-kws-routes-validated; human-acoustic-pending (2026-10-31)
 
 **Parent:** [小爱豆包 spec](../spec.md)
 
@@ -20,6 +20,11 @@ Execution: completed-mock (2026-10-29); real-acoustics-device-pending; silent-te
 - [x] 以假 Client 验证路由和请求次数，测试传输不执行 shell 或播放音频。
 - [x] 纯原生启动/唤醒回归通过，旧配置迁移和混合模式独立记录验证结果。
 - [x] 自定义词在真实播报期间的可靠打断和声学识别率明确不列为本任务通过保证。
+- [x] 低音量真机复现播放中自定义唤醒的自播回声误识别，并回滚不安全的播放中 KWS 实现。
+- [x] 保留原生唤醒事件打断路径；播放中关闭录音/KWS，避免旧播报与自播回声重叠。
+- [x] API 直播放音路径也在完整播放生命周期内暂停 KWS，避免 `/api/tts/doubao` 自播再次触发“豆包豆包”。
+- [x] 增加播放中打断能力门；只有启用开关且声明回声参考时才允许自定义唤醒切入播放。
+- [ ] 可靠的播放中“豆包豆包”打断：等待独立 AEC/回声抑制方案，不在当前固件和麦克风链路上继续扩展。
 
 
 ## Comments
@@ -31,3 +36,13 @@ Execution: completed-mock (2026-10-29); real-acoustics-device-pending; silent-te
 证据范围：应用入口测试覆盖两个自定义词、重复唤醒、原生/豆包反复切换、VAD 回调恢复、普通原生指令透传；模拟 HTTP/ASR/TTS 轮次验证播放时自定义词不切换、原厂事件停止当前 token 并恢复录音，模型请求只有一次。启动子进程测试覆盖双词生成、缺文件、非法配置、模型初始化/设备服务失败以及线程/reader 释放。新增 `scripts/check_mixed_wake_audio.py` 可用实际模型对文件进行纯收集验证，不导入设备服务；自动化文件测试使用合成帧 WAV 与确定性模型替身，验证读取、检测线程、派发出口和两类路由。当前本机没有真实模型/语音样本，未执行真实声学文件验收，不能据此声称识别率或真机效果已通过。
 
 部署说明与后续边界见 [混合唤醒运行手册](../../../docs/mixed-wake-runbook.md)。本任务未连接音箱、未发声、未更改或重启生产、未构建/启动容器、未 push。原生业务由豆包反馈、持续音乐让出与语音轮次的声音指令整合继续由任务 05 验证。
+
+2026-10-31：software-complete; mixed-routing-mock-validated; real-device-acoustics-not-tested。软件交付与生产部署分开记录；Hermes 使用独立纯文字合同、空服务器工具集，实际工具由 Bridge 白名单执行。验证和未执行项见 `docs/doubao-silent-validation.md` 的 2026-10-31 节；没有调用真实音箱、HA 写操作或重启生产服务。
+
+2026-10-31 最终收尾：用户允许低音量真机与卧室台灯测试后，已部署原生Hermes直连最终Bridge，完成自动验收。台灯最终off；Hermes/HA镜像与进程未变，生产HA只读、常驻记录关闭。原文字适配器/空工具集为已废弃的历史实现；以ADR-0005及 [最终报告](../../../docs/automated-acceptance.md) 为准。真实与Mock界限及真人待验收项见该报告。
+
+2026-11-01 真机回声复现：播放中保持自定义 KWS 的临时 `barge-in` 镜像会识别到音箱自己播出的“豆包”，且旧播报未可靠停止。已通过隔离回归确认安全回退，生产回到 `emotion-instructions` 镜像；原生事件打断保留。自定义词播放中打断转为 AEC 前置任务。
+
+2026-11-01 API 路径修复：受控 `/api/tts/doubao` 长播报也复现了自播 KWS 事件，已在 API 层补齐播放期间暂停/结束恢复。生产切换 `tts-kws-guard-20261101` 后，包含“豆包豆包”的真实长播报自唤醒事件为 0；用户主动插话仍保留 AEC 前置边界。
+
+2026-11-01 能力门部署：新增 `BARGE_IN_ENABLE`/`BARGE_IN_ECHO_REFERENCE` 双开关和 `BargeInCapability`，默认关闭。生产切换 `barge-capability-gate-20261101` 后，低音量含唤醒词长播报自唤醒事件仍为 0；LX06 未提供回声参考，播放中自定义打断继续保持未启用。

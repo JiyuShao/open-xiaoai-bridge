@@ -1,0 +1,20 @@
+ARG NETEASE_API_VERSION=4.41.1
+FROM node:22-alpine@sha256:fe4f6d74e20370acb04ad889077d14d0f64a9c8ea6a42bc60cddf1e844699914
+
+ARG NETEASE_API_VERSION
+ENV NODE_ENV=production
+ENV PORT=3000
+WORKDIR /app
+
+# 使用仍维护的 Enhanced 分支；版本固定，避免协议随 latest 漂移。
+# 仅安装运行时依赖，不执行 npm 生命周期脚本；凭据由 data 卷提供。
+RUN npm install --global --omit=dev --ignore-scripts "@neteasecloudmusicapienhanced/api@${NETEASE_API_VERSION}" \
+    && npm cache clean --force \
+    && mkdir -p /app/data \
+    && chown -R node:node /app /usr/local/lib/node_modules
+
+USER node
+EXPOSE 3000
+COPY scripts/netease_session_server.cjs /app/session-server.cjs
+COPY scripts/netease_music_library.cjs /app/netease_music_library.cjs
+CMD ["node", "/app/session-server.cjs"]

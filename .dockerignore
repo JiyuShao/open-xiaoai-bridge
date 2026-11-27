@@ -28,6 +28,7 @@ core/models/
 # Local env files
 .env
 .env.local
+.env.*
 
 # Documentation
 docs/

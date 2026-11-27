@@ -1,0 +1,38 @@
+name: music-assistant
+
+# 独立于 xiaoai-ai 的音乐服务。网易云登录状态保存在独立网易云 API 的 data，
+# 不写入 Bridge 的 .env.services，也不进入 Git。
+services:
+  music-assistant:
+    image: ${MUSIC_ASSISTANT_IMAGE:-ghcr.io/music-assistant/server:2.6.0}
+    container_name: music-assistant
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - type: bind
+        source: ${MA_DATA_DIR:-/mnt/data/docker/1panel/1panel/apps/music-assistant/music-assistant/data}
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./providers/netease_bridge
+        target: /app/venv/lib/python3.13/site-packages/music_assistant/providers/netease_bridge
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - hermes_native
+    ports:
+      - "${MA_BIND_ADDRESS:-192.168.1.2}:${MA_PORT:-8095}:8095"
+      # Music Assistant's streamserver serves the temporary audio URL that
+      # the LX06 fetches. Keep it on the LAN address; do not expose it on all
+      # interfaces by default.
+      - "${MA_BIND_ADDRESS:-192.168.1.2}:${MA_STREAM_PORT:-8097}:8097"
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  hermes_native:
+    external: true
+    name: 1panel-network

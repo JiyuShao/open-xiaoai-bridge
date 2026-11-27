@@ -1,7 +1,7 @@
 # 06: 文件语音进入小爱豆包并验证现有 ASR
 
 Status: ready-for-agent
-Execution: completed-mock (2026-10-29); local-asr-cloud-real-quality-pending
+Execution: software-complete; production-deployed; real-synthetic-asr-hermes-tts-speaker-validated (2026-10-31)
 
 **Parent:** [小爱豆包 spec](../spec.md)
 
@@ -28,3 +28,7 @@ Execution: completed-mock (2026-10-29); local-asr-cloud-real-quality-pending
 默认 mock 以PCM标记驱动数值引擎替身，必须明确标记 mock-models，不构成普通话、英语或四川话识别准确率证据。local 模式复用真实 SenseVoice 与关键词生成入口，默认20秒整句窗口（可覆盖），缺模型/依赖立即准确失败；真实音质/听感/远场均未执行。未消费的输入轮次判失败，不输出成功报告。
 
 定向3项验证多轮、空识别不发模型请求、英语/四川话模拟转写、没事了退出、监听超时、1.5秒长句及真实模型缺失。此前完整回归139项（136通过、3跳过），补长句后定向3项通过；最终全套继续随服务器静默验收执行。Standards/Spec双轴审查最终均0项；已修复真实词表未更新及固定1秒超时导致漏消费仍成功的问题。所有测试无麦克风、无播放、无生产修改。
+
+2026-10-31：software-complete; real-local-vad-asr-synthetic-audio-validated; household-microphone-not-tested。软件交付与生产部署分开记录；Hermes 使用独立纯文字合同、空服务器工具集，实际工具由 Bridge 白名单执行。验证和未执行项见 `docs/doubao-silent-validation.md` 的 2026-10-31 节；没有调用真实音箱、HA 写操作或重启生产服务。
+
+2026-10-31 最终收尾：用户允许低音量真机与卧室台灯测试后，已部署原生Hermes直连最终Bridge，完成自动验收。台灯最终off；Hermes/HA镜像与进程未变，生产HA只读、常驻记录关闭。原文字适配器/空工具集为已废弃的历史实现；以ADR-0005及 [最终报告](../../../docs/automated-acceptance.md) 为准。真实与Mock界限及真人待验收项见该报告。

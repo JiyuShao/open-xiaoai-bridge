@@ -62,4 +62,5 @@ __pycache__/
 .env
 .env.*
 !.env.example
+!.env.services.example
 .DS_Store

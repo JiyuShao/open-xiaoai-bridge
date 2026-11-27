@@ -39,6 +39,7 @@ OpenXiaoAI HTTP API 提供了一套远程控制小爱音箱播放语音的接口
 |------|------|------|
 | `/api/health` | GET | 健康检查 |
 | `/api/status` | GET | 获取音箱状态 |
+| `/api/xiaoai/device-readonly` | GET | 读取设备只读安全诊断 |
 | `/api/wakeup` | POST | 唤醒小爱 |
 | `/api/interrupt` | POST | 打断当前播放 |
 | `/api/play/file` | POST | 上传并播放音频文件 |
@@ -104,6 +105,32 @@ OpenXiaoAI HTTP API 提供了一套远程控制小爱音箱播放语音的接口
 
 ---
 
+## 设备只读安全诊断
+
+### GET /api/xiaoai/device-readonly
+
+通过已鉴权的 Client 读取型号、当前启动槽、麦克风状态、固件标识、LED 脚本和 Client 进程摘要。该接口只使用固定的读取命令，不接受 shell 参数，也不会刷写分区、切换启动槽、重启服务或播放声音。
+
+**Response:**
+```json
+{
+  "success": true,
+  "data": {
+    "model": "LX06",
+    "boot_part": "boot0",
+    "mic": "on",
+    "firmware": "DISTRIB_RELEASE='1.94.13';",
+    "led_scripts": {"show_led": true, "shut_led": true},
+    "client": {"status": "running", "binary_sha256": "..."},
+    "probe_exit_code": 0
+  }
+}
+```
+
+需要使用与其他 Bridge 接口相同的 `Authorization: Bearer <OPEN_XIAOAI_TOKEN>` 请求头。序列号不会返回；Client 摘要用于和服务器备份中的制品清单比对。
+
+---
+
 ## 唤醒音箱
 
 ### POST /api/wakeup
@@ -130,6 +157,8 @@ curl -X POST http://{host}:9092/api/wakeup \
 ### POST /api/interrupt
 
 打断当前播放（相当于按音箱的暂停/打断键）。
+
+混合 Hermes 会话的结束使用 `POST /api/xiaoai/end_conversation`，并携带新的 `request_id`。该专用路径由 `WakeupSessionManager` 幂等清理 Hermes/OpenAI 控制器、任务、TTS 播放、录音、KWS 与会话灯效；`POST /api/xiaoai/interrupt` 只停止当前播放，不结束混合会话。连续对话中的本地退出词仍走控制器快速路径。
 
 **Example:**
 ```bash
@@ -216,11 +245,10 @@ curl -X POST http://{host}:9092/api/play/url \
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
 | text | string | 是 | 要合成的文本 |
-| app_id | string | 否 | App ID（默认从 config.py 读取） |
-| access_key | string | 否 | Access Key（默认从 config.py 读取） |
+| api_key | string | 否 | API Key（建议由服务端 `DOUBAO_TTS_API_KEY` 注入，不在请求里传递） |
 | resource_id | string | 否 | 资源 ID（自动根据音色检测） |
 | speaker_id | string | 否 | 音色 ID（默认 `zh_female_vv_uranus_bigtts`） |
-| speed | float | 否 | 语速，0.8-2.0（默认 1.0） |
+| speed | float | 否 | 语速，0.5-2.0（默认 1.0） |
 | emotion | string | 否 | 情感参数（仅多情感音色支持） |
 | context_texts | array | 否 | 上下文指令（仅 2.0 音色支持） |
 | blocking | bool | 否 | 是否阻塞等待（默认 `false`） |
@@ -347,13 +375,14 @@ curl http://{host}:9092/api/tts/doubao_voices?version=1.0
 
 ## 配置说明
 
-在 `config.py` 中配置豆包 TTS 默认参数：
+通过 `.env.services` 注入 `DOUBAO_TTS_API_KEY`，Python 配置读取该变量（需 `import os`）。接口使用官方 `X-Api-Key` 鉴权，不需要控制台名称或 App ID。
+
+豆包 TTS 默认参数：
 
 ```python
 "tts": {
     "doubao": {
-        "app_id": "your_app_id",
-        "access_key": "your_access_key",
+        "api_key": os.environ.get("DOUBAO_TTS_API_KEY", ""),
         # "resource_id": "seed-tts-2.0",  # 可选，自动检测
         "default_speaker": "zh_female_vv_uranus_bigtts",
     }

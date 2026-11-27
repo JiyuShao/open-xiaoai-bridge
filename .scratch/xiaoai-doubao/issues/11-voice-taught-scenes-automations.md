@@ -5,7 +5,7 @@
 **Blocked by:** 03: xiaoai-bridge 原生指令与操作记录闭环；08: Home Assistant 连接与语义工具边界
 
 Status: ready-for-agent
-Execution: completed-mock (2026-10-29); real-services-and-deployment-pending
+Execution: software-complete; scenes-and-automations-mock-validated; production-writes-not-run (2026-10-31)
 
 - [x] “以后我说某句话就执行动作”可以创建场景；“设备发生某事后执行动作或提醒”可以创建自动化。
 - [x] 保存前检查实体、服务、状态值、条件和动作参数，发现不存在或不安全的内容时不保存并说明原因。
@@ -17,3 +17,5 @@ Execution: completed-mock (2026-10-29); real-services-and-deployment-pending
 ## Comments
 
 2026-10-29：按用户“暂时全部使用 Mock”执行。软件实现与协议替身验收完成；勾选项表示 Mock 证据，不表示生产服务或真实设备已完成。实际 Hermes profile、HA 配置/触发、Recorder365部署与真实 TTS 均待专用环境验证。实现与限制见 docs/home-assistant-tools.md；静默验收见 docs/doubao-silent-validation.md。
+
+2026-10-31：software-complete; scenes-and-automations-mock-validated; production-writes-not-run。软件交付与生产部署分开记录；Hermes 使用独立纯文字合同、空服务器工具集，实际工具由 Bridge 白名单执行。验证和未执行项见 `docs/doubao-silent-validation.md` 的 2026-10-31 节；没有调用真实音箱、HA 写操作或重启生产服务。

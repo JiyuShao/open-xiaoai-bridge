@@ -35,7 +35,7 @@ HERMES_BASE_URL=http://.../v1 HA_BASE_URL=http://... \
 
 启动时先验证配置再启动设备监听。定时任务和自动化提醒订阅由 `MainApp.loop` 托管，退出时取消；运行库应由单一 Bridge 进程独占，不能将同一 SQLite 文件提供给多个运行实例。启用这些功能会增加到点播报路径；当前只运行隔离 Mock，没有将其部署到生产。
 
-`ha_entities`、`ha_state`、`ha_services` 和 `ha_history` 在白名单模式只返回允许实体，在 allow-all 模式返回 Home Assistant 返回的实体/服务范围。allow-all 的 `ha_call_service` 直接执行任意已注册服务；HTTP 成功记录为 `completed/ha_http_200`，传输或超时记录为 `unknown`，不会自动重试。白名单模式的 `device_control` 仍依据当前用户原话和配置选择唯一原生/HA路径，模型的 route 字段不构成授权。明确要求 HA 时强制 HA，否则已知原生优先，未知路径返回 needs_info。选路、实体、动作、服务摘要、确认依据和结果进入共享 SQLite 审计，一轮不能换路径双发。
+`ha_entities`、`ha_state`、`ha_services` 和 `ha_history` 在白名单模式只返回允许实体，在 allow-all 模式返回 Home Assistant 返回的实体/服务范围。allow-all 的 `ha_call_service` 直接执行任意已注册服务；HTTP 成功记录为 `completed/ha_http_200`，传输或超时记录为 `unknown`，不会自动重试。设备控制默认走 HA/Bridge 语义工具；用户明确要求原生小爱时才选择 `xiaoai_command`，HA 不可用或不支持时先说明并询问是否切换。模型的 route 字段不构成授权。选路、实体、动作、服务摘要、确认依据和结果进入共享 SQLite 审计，一轮不能换路径双发。
 
 门锁、climate、燃气、热水器、取暖器及 `risk: high` 强制确认，且不得加入后台规则或定时动作。确认绑定 session、实体、动作和选路，并要求下一轮用户原话为“确认/同意/是的/确认执行”；5 分钟过期、一次消费。设备确认仅在内存，重启需重新询问。启用 HA 时，自由文本原生工具只接受精确的持续播放音乐请求；设备操作必须走实体绑定的工具，以免绕过选路和确认。
 

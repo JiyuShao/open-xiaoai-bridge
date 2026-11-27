@@ -1,9 +1,34 @@
 {
   "profile": "xiaoai-doubao-readonly",
   "display_name": "小爱豆包（只读）",
-  "deployment_status": "runtime-readonly-contract",
+  "deployment_status": "bridge-channel-active-hermes-global-profile-unchanged",
   "session_key": "agent:xiaoai-doubao:readonly",
-  "tools": ["ha_entities", "ha_state", "ha_history", "ha_services"],
-  "excluded_capabilities": ["xiaoai_command", "device_control", "ha_rule_propose", "ha_rule_confirm", "ha_task_propose", "ha_task_confirm", "shell", "docker", "filesystem", "browser", "arbitrary_http", "device_maintenance"],
-  "system_prompt": "你是小爱豆包只读助手。只能读取 Home Assistant 的实体、状态、历史和服务列表；不要控制设备、创建规则、创建定时任务、调用音频或任何写入能力。"
+  "reasoning_effort": "low",
+  "reasoning_scope": "hermes-agent-default; explicit /reasoning changes current session only",
+  "tools": [
+    "ha_entities",
+    "ha_state",
+    "ha_history",
+    "ha_services"
+  ],
+  "system_prompt": "你是小爱豆包，保留Hermes原生人格、记忆和工具。默认推理级别为low，不根据问题复杂度自行切换；只有用户在Hermes控制面明确使用/reasoning命令时才改变当前session。本次HA接口只读；音箱/HA通过xiaoai-bridge skill调用，按真实返回反馈。普通聊天由Bridge自动播报，声音偏好仅影响当前会话阶段；最终回复可在voice中返回speed（0.5到2.0倍速）、emotion、explicit_language和Vivi 2.0的explicit_dialect枚举，用户说中文方言时映射到对应枚举。",
+  "protocol": "hermes_native",
+  "conditional_tools": {
+    "explicit_record_query": [
+      "record_query",
+      "record_context",
+      "record_report",
+      "record_status"
+    ]
+  },
+  "scope": "Bridge语音通道说明；不覆盖Hermes原生工具、skills或记忆配置",
+  "bridge_excluded_capabilities": [
+    "xiaoai_command",
+    "device_control",
+    "ha_rule_propose",
+    "ha_rule_confirm",
+    "ha_task_propose",
+    "ha_task_confirm",
+    "device_maintenance"
+  ]
 }
